@@ -98,6 +98,23 @@ void SignalDelegator::HandleSignal(FEX::HLE::ThreadStateObject* Thread, int Sign
       return;
     }
 
+    // Faults passed on to the guest are logged (the first 200, then at powers of two): a guest that turns faults into
+    // exceptions, as Java does with null checks, otherwise only shows a wrong exception when FEX or the host delivered
+    // one it should not have.
+    if ((Signal == SIGSEGV || Signal == SIGBUS || Signal == SIGILL || Signal == SIGFPE) && static_cast<siginfo_t*>(Info)->si_code > 0) {
+      static std::atomic<uint64_t> Forwarded {};
+      const auto N = ++Forwarded;
+      if (N <= 200 || (N & (N - 1)) == 0) {
+        const auto SigInfo = static_cast<siginfo_t*>(Info);
+        const auto HostPC = ArchHelpers::Context::GetPc(UContext);
+        auto CTX = Thread->Thread->CTX;
+        const bool InJIT = CTX->IsAddressInCodeBuffer(Thread->Thread, HostPC);
+        LogMan::Msg::IFmt("guest fault {}: signal {} code {} address {:#x}, host pc {:#x}{}, guest rip {:#x}", N, Signal,
+                          SigInfo->si_code, reinterpret_cast<uintptr_t>(SigInfo->si_addr), HostPC, InJIT ? " (JIT)" : "",
+                          InJIT ? CTX->RestoreRIPFromHostPC(Thread->Thread, HostPC) : Thread->Thread->CurrentFrame->State.rip);
+      }
+    }
+
     // Now let the frontend handle the signal
     // It's clearly a guest signal and this ends up being an OS specific issue
     HandleGuestSignal(Thread, Signal, Info, UContext);
