@@ -153,6 +153,11 @@ struct GuestToHostMap {
     return rv;
   }
 
+  bool HasCodePage(uint64_t Address, const LookupCacheReadLockToken&) const {
+    auto it = CodePages.find(Address >> 12);
+    return it != CodePages.end() && !it->second.empty();
+  }
+
   void ClearCache(const LookupCacheWriteLockToken&);
 };
 
@@ -282,6 +287,12 @@ public:
     LockTime.reset();
 
     return Shared->AddBlockExecutableRange(Addresses, Start, Length, lk);
+  }
+
+  // Whether the page holding Address is marked as containing code
+  bool HasCodePage(uint64_t Address) {
+    auto lk = Shared->AcquireReadLock();
+    return Shared->HasCodePage(Address, lk);
   }
 
   // Adds to Guest -> Host code mapping

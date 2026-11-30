@@ -787,8 +787,54 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   }
 
   // Generate IR + Meta Info
-  auto [IRView, TotalInstructions, TotalInstructionsLength, StartAddr, Length, NeedsAddGuestCodeRanges] =
-    GenerateIR(Thread, GuestRIP, Config.GDBSymbols(), MaxInst);
+  //
+  // With mtrack, a page is write-protected once it holds translated code, and a write to it then invalidates that code.
+  // That protection used to come only after the block had been decoded and compiled, so a write landing between the
+  // decoder's read and the protection went unseen and the block ran stale code from then on (HotSpot writes a `jmp $`
+  // while it patches compiled code and the real instruction a moment later). A decode is therefore kept only when every
+  // page it read was protected before it was read: the entry page is protected (then marked as holding code, so a page
+  // marked by another thread is always protected already) before decoding, and when the block turns out to read other
+  // pages that were not, those are protected too and the block is decoded again. A write after the protection faults and
+  // invalidates the block once it has been added (invalidation waits for CodeInvalidationMutex, held shared here).
+  const bool ProtectBeforeDecode = !CodeCache.IsGeneratingCache && Config.SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK;
+  fextl::vector<uint64_t> ProtectedPages;
+  auto ProtectPage = [&](uint64_t Page) {
+    if (!Thread->LookupCache->HasCodePage(Page)) {
+      SyscallHandler->MarkGuestExecutableRange(Thread, Page, FEXCore::Utils::FEX_PAGE_SIZE);
+      const fextl::set<uint64_t> Entry {GuestRIP};
+      Thread->LookupCache->AddBlockExecutableRange(Thread, Entry, Page, FEXCore::Utils::FEX_PAGE_SIZE);
+    }
+    ProtectedPages.push_back(Page);
+  };
+  auto GenerateProtectedIR = [&]() {
+    if (ProtectBeforeDecode) {
+      ProtectPage(GuestRIP & FEXCore::Utils::FEX_PAGE_MASK);
+    }
+    for (int Attempt = 0;; ++Attempt) {
+      auto Result = GenerateIR(Thread, GuestRIP, Config.GDBSymbols(), MaxInst);
+      if (!ProtectBeforeDecode || !Result.IRView || !Result.NeedsAddGuestCodeRanges) {
+        return Result;
+      }
+
+      bool ReadUnprotected = false;
+      auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+      for (auto CodePage : BlockInfo->CodePages) {
+        if (std::find(ProtectedPages.begin(), ProtectedPages.end(), CodePage) == ProtectedPages.end()) {
+          ProtectPage(CodePage);
+          ReadUnprotected = true;
+        }
+      }
+      // Each new decode adds a protected page; one that still wanders after many is kept as upstream would.
+      if (!ReadUnprotected || Attempt == 63) {
+        return Result;
+      }
+
+      // Decode again from the now protected pages.
+      Thread->OpDispatcher->DelayedDisownBuffer();
+    }
+  };
+
+  auto [IRView, TotalInstructions, TotalInstructionsLength, StartAddr, Length, NeedsAddGuestCodeRanges] = GenerateProtectedIR();
   if (!IRView) {
     // OpDispatcher IR already released in this case.
     return {{}, nullptr, 0, 0, false};
