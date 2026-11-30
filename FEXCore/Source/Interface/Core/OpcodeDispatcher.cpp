@@ -892,6 +892,16 @@ void OpDispatchBuilder::JUMPOp(OpcodeArgs) {
   }
 
   CalculateDeferredFlags();
+
+  // A jump to itself (`jmp $`) spins until another thread rewrites it, which an x86 CPU then runs: HotSpot writes one
+  // while it patches a method entry and replaces it a moment later, with the threads that arrived meanwhile spinning on
+  // it. As a branch within the block, or an exit linked to its own block, the loop never left the host code, and those
+  // threads spun for ever on the stale code. Exit through the block lookup instead, which invalidation reaches.
+  if (TargetRIP == Op->PC) {
+    ExitFunction(_GetRelocatedPC(Op, TargetOffset, false));
+    return;
+  }
+
   // This is just an unconditional relative literal jump
   if (Multiblock) {
     auto JumpBlock = JumpTargets.find(TargetRIP);
