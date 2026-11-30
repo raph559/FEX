@@ -236,7 +236,8 @@ public:
     // Thread object isn't valid very early in frontend's initialization.
     // To be more optimal the frontend should provide this code with a valid Thread object earlier.
     auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), CallingThread);
-    CTX->InvalidateCodeBuffersCodeRange(Start, Length);
+    // Only a write fault comes here: its blocks are kept aside, to be used again if their bytes are unchanged.
+    CTX->RetireCodeBuffersCodeRange(Start, Length);
     for (auto& Thread : Threads) {
       CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Start, Length);
     }

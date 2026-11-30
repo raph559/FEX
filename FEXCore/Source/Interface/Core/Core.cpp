@@ -876,6 +876,15 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   };
 }
 
+// Hash of the x86 bytes in the ranges, as they are in memory now.
+static uint64_t HashBlockSource(const fextl::vector<std::pair<uint64_t, uint64_t>>& Ranges) {
+  uint64_t Hash = 0;
+  for (const auto& [Start, Size] : Ranges) {
+    Hash = XXH3_64bits_withSeed(reinterpret_cast<const void*>(Start), Size, Hash);
+  }
+  return Hash;
+}
+
 uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
   if constexpr (BLOCK_DEBUGGING) {
     // Block debugging logic is hand-written and needs to be handled with care.
@@ -901,6 +910,24 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   // The backends only check L1 and L2, not L3
   if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
     return HostCode;
+  }
+
+  // Dropped after a write to its page but compiled from the same bytes as are there now: used again. Its pages are
+  // write-protected again first, so a write from here on faults (and waits for CodeInvalidationMutex, held shared).
+  if (MaxInst != 1 && Config.SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK) {
+    if (auto Retired = Thread->LookupCache->TakeRetired(GuestRIP)) {
+      const fextl::set<uint64_t> Entry {GuestRIP};
+      for (auto CodePage : Retired->CodePages) {
+        if (Thread->LookupCache->AddBlockExecutableRange(Thread, Entry, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
+          SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+        }
+      }
+      if (HashBlockSource(Retired->Source->Ranges) == Retired->Source->Hash) {
+        Thread->LookupCache->AddBlockMapping(Thread, GuestRIP, Retired->CodePages, reinterpret_cast<void*>(Retired->HostCode),
+                                             Retired->Source);
+        return Retired->HostCode;
+      }
+    }
   }
 
   // Accumulate a JIT count now, as even if another thread raced us, it should count as a compile.
@@ -960,11 +987,24 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   }
 
   fextl::vector<uint64_t> CodePages;
+  fextl::shared_ptr<const GuestToHostMap::BlockSource> Source;
 
   if (NeedsAddGuestCodeRanges) {
     // Track in the guest to host map all entrypoints for all pages the compiled block touches, if any page didn't previously
     // contain code, inform the frontend so it can setup SMC detection.
     auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+    if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK && MaxInst != 1) {
+      // The bytes are those decoded: the pages were write-protected before the decode, and a write since then waits for
+      // CodeInvalidationMutex, held shared here.
+      fextl::vector<std::pair<uint64_t, uint64_t>> Ranges;
+      for (const auto& Block : BlockInfo->Blocks) {
+        if (Block.Size) {
+          Ranges.emplace_back(Block.Entry, Block.Size);
+        }
+      }
+      const auto Hash = HashBlockSource(Ranges);
+      Source = fextl::make_shared<const GuestToHostMap::BlockSource>(GuestToHostMap::BlockSource {std::move(Ranges), Hash});
+    }
     CodePages.reserve(BlockInfo->CodePages.size());
     CodePages.insert(CodePages.end(), BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
     for (auto CodePage : BlockInfo->CodePages) {
@@ -977,7 +1017,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   // Insert to lookup cache
 
   for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
-    Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr);
+    Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr, Source);
   }
 
   if (CodeMapWriter) {
@@ -1009,6 +1049,22 @@ uintptr_t ContextImpl::CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, ui
   Thread->CPUBackend->ClearRelocations();
 
   return (uintptr_t)CodePtr;
+}
+
+void ContextImpl::RetireCodeBuffersCodeRange(uint64_t Start, uint64_t Length) {
+  FEXCORE_PROFILE_SCOPED("RetireCodeBuffersCodeRange");
+
+  LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+  std::scoped_lock lk {CodeBufferListLock};
+  auto it = CodeBufferList.begin();
+  while (it != CodeBufferList.end()) {
+    if (auto Strong = it->lock()) {
+      Strong->LookupCache->InvalidateRange(Start, Length, true);
+      it++;
+    } else {
+      it = CodeBufferList.erase(it);
+    }
+  }
 }
 
 void ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) {

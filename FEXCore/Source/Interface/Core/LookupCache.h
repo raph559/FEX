@@ -81,25 +81,43 @@ struct GuestToHostMap {
   fextl::unique_ptr<std::pmr::polymorphic_allocator<std::byte>> BlockLinks_pma;
   BlockLinksMapType* BlockLinks;
 
+  // The x86 bytes a block was compiled from, as ranges, and their hash (ContextImpl::CompileBlock).
+  struct BlockSource {
+    fextl::vector<std::pair<uint64_t, uint64_t>> Ranges;
+    uint64_t Hash;
+  };
+
   struct BlockEntry {
     uint64_t HostCode;
     fextl::vector<uint64_t> CodePages;
+    fextl::shared_ptr<const BlockSource> Source {};
   };
 
   fextl::robin_map<uint64_t, BlockEntry> BlockList;
+
+  // Blocks dropped because their x86 page was written to (RetireCodeBuffersCodeRange). Their host code stays in the code
+  // buffer until it is cleared, and a block whose bytes turn out unchanged is used again instead of compiled again: a
+  // write often lands next to code in the same page, not in it (data a JIT keeps beside its code, and on hosts with
+  // 16 KiB pages a neighbouring 4 KiB page).
+  fextl::robin_map<uint64_t, BlockEntry> RetiredBlocks;
 
   fextl::map<uint64_t, fextl::vector<uint64_t>> CodePages;
 
   GuestToHostMap();
 
   // Adds to Guest -> Host code mapping
-  const BlockEntry& AddBlockMapping(uint64_t Address, const fextl::vector<uint64_t>& CodePages, void* HostCode, const LookupCacheWriteLockToken&) {
+  const BlockEntry& AddBlockMapping(uint64_t Address, const fextl::vector<uint64_t>& CodePages, void* HostCode, const LookupCacheWriteLockToken& lk) {
+    return AddBlockMapping(Address, CodePages, HostCode, {}, lk);
+  }
+
+  const BlockEntry& AddBlockMapping(uint64_t Address, const fextl::vector<uint64_t>& CodePages, void* HostCode,
+                                    fextl::shared_ptr<const BlockSource> Source, const LookupCacheWriteLockToken&) {
     // This may replace an existing mapping
     // NOTE: Generally no previous entry should exist, however there is one exception:
     //       If the backend updates the active thread's CodeBuffer, the new associated LookupCache
     //       may already contain the block address. Since is comparatively rare, we'll just leak
     //       one of the two blocks in this case.
-    return BlockList.insert_or_assign(Address, BlockEntry {(uintptr_t)HostCode, CodePages}).first->second;
+    return BlockList.insert_or_assign(Address, BlockEntry {(uintptr_t)HostCode, CodePages, std::move(Source)}).first->second;
   }
 
   const BlockEntry* FindBlock(uint64_t Address, const LookupCacheReadLockToken&) {
@@ -110,7 +128,7 @@ struct GuestToHostMap {
     return &HostCode->second;
   }
 
-  bool Erase(uint64_t Address, const LookupCacheWriteLockToken&) {
+  bool Erase(uint64_t Address, const LookupCacheWriteLockToken&, bool Retire = false) {
     // Sever any links to this block
     auto lower = BlockLinks->lower_bound({Address, nullptr});
     auto upper = BlockLinks->upper_bound({Address, reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(UINTPTR_MAX)});
@@ -119,10 +137,20 @@ struct GuestToHostMap {
     }
 
     // Remove from BlockList
-    return BlockList.erase(Address) != 0;
+    auto it = BlockList.find(Address);
+    if (it == BlockList.end()) {
+      return false;
+    }
+    if (Retire && it->second.Source) {
+      RetiredBlocks.insert_or_assign(Address, std::move(it->second));
+    }
+    BlockList.erase(it);
+    return true;
   }
 
-  void InvalidateRange(uint64_t Start, uint64_t Length) {
+  // Retire: the range was written to (the blocks may be used again if their bytes are unchanged). Otherwise its memory
+  // changed in other ways (unmapped, replaced, protection), and retired blocks in it are dropped as well.
+  void InvalidateRange(uint64_t Start, uint64_t Length, bool Retire = false) {
     auto lk = AcquireWriteLock();
 
     auto lower = CodePages.lower_bound(Start >> 12);
@@ -130,10 +158,31 @@ struct GuestToHostMap {
 
     for (auto it = lower; it != upper; it++) {
       for (const auto& Entry : it->second) {
-        Erase(Entry, lk);
+        Erase(Entry, lk, Retire);
       }
     }
     CodePages.erase(lower, upper);
+
+    if (!Retire && !RetiredBlocks.empty()) {
+      const uint64_t FirstPage = Start & ~0xFFFULL, LastPage = (Start + Length - 1) & ~0xFFFULL;
+      for (auto it = RetiredBlocks.begin(); it != RetiredBlocks.end();) {
+        bool Overlaps = false;
+        for (auto Page : it->second.CodePages) {
+          Overlaps |= Page >= FirstPage && Page <= LastPage;
+        }
+        it = Overlaps ? RetiredBlocks.erase(it) : std::next(it);
+      }
+    }
+  }
+
+  std::optional<BlockEntry> TakeRetired(uint64_t Address, const LookupCacheWriteLockToken&) {
+    auto it = RetiredBlocks.find(Address);
+    if (it == RetiredBlocks.end()) {
+      return std::nullopt;
+    }
+    BlockEntry Entry = std::move(it->second);
+    RetiredBlocks.erase(it);
+    return Entry;
   }
 
   void AddBlockLink(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
@@ -301,14 +350,21 @@ public:
     return Shared->HasCodePage(Address, lk);
   }
 
+  // Takes the retired block for Address, if any (GuestToHostMap::RetiredBlocks).
+  std::optional<GuestToHostMap::BlockEntry> TakeRetired(uint64_t Address) {
+    auto lk = Shared->AcquireWriteLock();
+    return Shared->TakeRetired(Address, lk);
+  }
+
   // Adds to Guest -> Host code mapping
-  void AddBlockMapping(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, const fextl::vector<uint64_t>& CodePages, void* HostCode) {
+  void AddBlockMapping(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, const fextl::vector<uint64_t>& CodePages, void* HostCode,
+                       fextl::shared_ptr<const GuestToHostMap::BlockSource> Source = {}) {
     std::optional<FEXCore::SHMStats::AccumulationBlock<uint64_t>> LockTime(
       Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedCacheWriteLockTime : nullptr);
     auto lk = Shared->AcquireWriteLock();
     LockTime.reset();
 
-    const auto& Entry = Shared->AddBlockMapping(Address, CodePages, HostCode, lk);
+    const auto& Entry = Shared->AddBlockMapping(Address, CodePages, HostCode, std::move(Source), lk);
 
     // There is no need to update L1 or L2, they will get updated on first lookup
     // However, adding to L1 here increases performance
