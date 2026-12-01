@@ -22,10 +22,21 @@ public:
     Size = BaseSize;
   }
 
+  // Code that is not written where it runs: on iOS the same memory is mapped once executable and once writable, at a
+  // fixed distance. Addresses (the cursor, labels) stay those the code runs at; stores go WriteDelta further.
+  void SetWriteDelta(intptr_t Delta) {
+    WriteDelta = Delta;
+  }
+
+  template<typename T>
+  T* Writable(T* Address) const {
+    return reinterpret_cast<T*>(reinterpret_cast<uintptr_t>(Address) + WriteDelta);
+  }
+
   template<typename T>
   requires (std::is_trivially_copyable_v<T>)
   void dcn(const T& Data) {
-    std::memcpy(CurrentOffset, &Data, sizeof(Data));
+    std::memcpy(Writable(CurrentOffset), &Data, sizeof(Data));
     CurrentOffset += sizeof(Data);
   }
   void dc8(uint8_t Data) {
@@ -43,7 +54,7 @@ public:
 
   void EmitString(const char* String) {
     const auto StringLength = strlen(String);
-    memcpy(CurrentOffset, String, StringLength);
+    memcpy(Writable(CurrentOffset), String, StringLength);
     CurrentOffset += StringLength;
   }
 
@@ -53,7 +64,7 @@ public:
     if (!CurrentAlignment) {
       return;
     }
-    std::memset(CurrentOffset, 0, Size - CurrentAlignment);
+    std::memset(Writable(CurrentOffset), 0, Size - CurrentAlignment);
     CurrentOffset += Size - CurrentAlignment;
   }
 
@@ -96,5 +107,6 @@ protected:
   uint8_t* BufferBase;
   uint8_t* CurrentOffset;
   uint64_t Size;
+  intptr_t WriteDelta {};
 };
 } // namespace ARMEmitter
