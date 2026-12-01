@@ -388,6 +388,8 @@ struct JITPointers {
   uint64_t F64FYL2XP1Handler {};
   uint64_t F64FPREMHandler {};
   uint64_t F64FPREM1Handler {};
+  // Makes a guest syscall for the JIT's Syscall op (Linux), and goes back to the top of the dispatcher.
+  uint64_t DispatcherSyscall {};
   /**  @} */
 
   // Copy of process-wide named vector constants data.
@@ -411,8 +413,10 @@ struct CpuStateFrame {
    * ARM64:
    *  - Bit 15: In syscall
    *  - Bit 14-0: Number of static registers spilled
+   *  - DISPATCHER_SYSCALL: the dispatcher made the syscall, so no code of a block is under way (the JIT's Syscall op)
    */
   uint64_t InSyscallInfo {};
+  static constexpr uint64_t DISPATCHER_SYSCALL = 1ULL << 32;
 
   uint32_t SignalHandlerRefCounter {};
 

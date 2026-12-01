@@ -913,6 +913,10 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     // back here, compile into the newest buffer and let go of the older ones, which return to the host.
     SyscallHandler->InvalidateGuestCodeRange(Thread, 0, Config.VirtualMemSize);
     JITMemory::Stats.Spare.fetch_add(1, std::memory_order_relaxed);
+    // Threads asleep in a syscall do not come back by themselves.
+    SyscallHandler->ReleaseSleepersCodeBuffers(Thread);
+  } else if (OldCodeBufferHeld.load(std::memory_order_relaxed) && OldCodeBufferHeld.exchange(false, std::memory_order_relaxed)) {
+    SyscallHandler->ReleaseSleepersCodeBuffers(Thread);
   }
   FEXCORE_PROFILE_SCOPED("CompileBlock");
   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedJITTime);
@@ -1122,6 +1126,74 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
 
     // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
     Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+  }
+}
+
+void ContextImpl::ReleaseSleepersCodeBuffers(const fextl::vector<FEXCore::Core::InternalThreadState*>& Threads) {
+  LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+
+  // Only syscalls the dispatcher makes return outside the blocks (the JIT's Syscall op).
+  if (!Config.DisableVixlIndirectCalls || SyscallHandler->GetOSABI() == FEXCore::HLE::SyscallOSABI::OS_GENERIC) {
+    return;
+  }
+
+  // In a syscall the dispatcher made, and in no signal handler: such a thread runs no code until it comes back to the
+  // top of the dispatcher, and looks for its next block there.
+  const auto Asleep = [](FEXCore::Core::InternalThreadState* Thread) {
+    const auto Frame = Thread->CurrentFrame;
+    return (__atomic_load_n(&Frame->InSyscallInfo, __ATOMIC_RELAXED) & FEXCore::Core::CpuStateFrame::DISPATCHER_SYSCALL) != 0 &&
+           __atomic_load_n(&Frame->SignalHandlerRefCounter, __ATOMIC_RELAXED) == 0;
+  };
+
+  const auto Latest = GetLatest();
+  std::scoped_lock lk {CodeBufferListLock};
+  for (auto& Weak : CodeBufferList) {
+    auto Buffer = Weak.lock();
+    if (!Buffer || Buffer == Latest || Buffer->MemoryReleased) {
+      continue;
+    }
+
+    fextl::vector<FEXCore::Core::InternalThreadState*> Sleepers;
+    bool MayRun = false;
+    for (auto Thread : Threads) {
+      if (!Thread || !Thread->CPUBackend || !Thread->CurrentFrame) {
+        continue;
+      }
+      if (Thread->CPUBackend->KeepsForSignalHandler(Buffer.get())) {
+        MayRun = true;
+        break;
+      }
+      if (Thread->CPUBackend->GetCurrentCodeBuffer() != Buffer.get()) {
+        continue;
+      }
+      if (!Asleep(Thread)) {
+        MayRun = true;
+        break;
+      }
+      Sleepers.push_back(Thread);
+    }
+    // Anyone else holding it (a thread linking the block it came from) may still run it.
+    if (MayRun || Buffer.use_count() != static_cast<long>(Sleepers.size()) + 1) {
+      continue;
+    }
+
+    // Nothing of the buffer stays where a sleeper looks for code when it wakes: its caches, the buffer's blocks.
+    for (auto Thread : Sleepers) {
+      auto lk = Thread->LookupCache->AcquireWriteLock();
+      Thread->LookupCache->ClearCache(lk);
+    }
+    // Pairs with the barrier after the dispatcher's syscall: a thread still seen in its syscall now sees its caches
+    // cleared when it comes back. One that came back meanwhile keeps the buffer, until it compiles.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!std::all_of(Sleepers.begin(), Sleepers.end(), Asleep)) {
+      continue;
+    }
+
+    // Nor on its return stack.
+    for (auto Thread : Sleepers) {
+      Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+    }
+    Buffer->ReleaseMemory();
   }
 }
 

@@ -283,6 +283,28 @@ DEF_OP(Syscall) {
   // X1: ThreadState
   // X2: Pointer to SyscallArguments
 
+  if (CTX->SyscallHandler->GetOSABI() != FEXCore::HLE::SyscallOSABI::OS_GENERIC && CTX->Config.DisableVixlIndirectCalls) {
+    // The dispatcher makes the call (Dispatcher::SyscallAddress), so it returns there and never into this block: a
+    // thread asleep in a syscall runs no code of its code buffer when it wakes, and the buffer can go meanwhile. The
+    // block ends here, with every static register in the state, the arguments and the next instruction's address on
+    // the stack; the dispatcher stores the result and goes on there.
+    SpillStaticRegs(TMP1);
+    ResetStack();
+
+    sub(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, FEXCore::HLE::SyscallArguments::STACK_SIZE);
+    for (uint32_t i = 0; i < FEXCore::HLE::SyscallArguments::MAX_ARGS; ++i) {
+      if (Op->Header.Args[i].IsInvalid()) {
+        continue;
+      }
+      str(GetReg(Op->Header.Args[i]).X(), ARMEmitter::Reg::rsp, i * 8);
+    }
+    str(GetReg(Op->ReturnRIP).X(), ARMEmitter::Reg::rsp, FEXCore::HLE::SyscallArguments::RETURN_RIP_OFFSET);
+
+    ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherSyscall));
+    br(TMP1);
+    return;
+  }
+
   PushDynamicRegs(TMP1);
 
   uint32_t GPRSpillMask = ~0U;

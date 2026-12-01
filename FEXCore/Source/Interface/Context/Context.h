@@ -220,6 +220,9 @@ public:
   void InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) override;
   void RetireCodeBuffersCodeRange(uint64_t Start, uint64_t Length) override;
   void InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
+  void ReleaseSleepersCodeBuffers(const fextl::vector<FEXCore::Core::InternalThreadState*>& Threads) override;
+  // A thread left an old code buffer that others still hold: the next compile checks whether only sleepers do.
+  std::atomic<bool> OldCodeBufferHeld {false};
   FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() override {
     return CodeInvalidationMutex;
   }

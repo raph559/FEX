@@ -246,6 +246,19 @@ public:
     after_callback(Start, Length);
   }
 
+  // Old code buffers that only threads asleep in a syscall hold go back to the host
+  // (FEXCore::Context::Context::ReleaseSleepersCodeBuffers).
+  void ReleaseSleepersCodeBuffers(FEXCore::Core::InternalThreadState* CallingThread) {
+    std::lock_guard lk(ThreadCreationMutex);
+    auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), CallingThread);
+    fextl::vector<FEXCore::Core::InternalThreadState*> List;
+    List.reserve(Threads.size());
+    for (auto& Thread : Threads) {
+      List.push_back(Thread->Thread);
+    }
+    CTX->ReleaseSleepersCodeBuffers(List);
+  }
+
   const fextl::vector<FEX::HLE::ThreadStateObject*>* GetThreads() const {
     return &Threads;
   }

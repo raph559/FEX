@@ -1113,6 +1113,10 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
         Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
         auto lk = ThreadState->LookupCache->AcquireWriteLock();
         ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
+        if (Prev.use_count() > 1) {
+          // Others still hold it, maybe only threads asleep in a syscall.
+          CTX->OldCodeBufferHeld.store(true, std::memory_order_relaxed);
+        }
       }
 
       // NOTE: 16-byte alignment of the new cursor offset must be preserved for block linking records

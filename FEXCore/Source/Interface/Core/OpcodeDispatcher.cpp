@@ -94,17 +94,26 @@ void OpDispatchBuilder::SyscallOp(OpcodeArgs, bool IsSyscallInst) {
   }
 
   FlushRegisterCache();
-  auto SyscallOp = _Syscall(Arguments[0], Arguments[1], Arguments[2], Arguments[3], Arguments[4], Arguments[5], Arguments[6]);
+  // On Linux the syscall ends its block: the arm64 JIT has the dispatcher make the call, store the result and go on at
+  // the next instruction, so that a thread asleep in a syscall runs no code of a block when it wakes.
+  const bool Generic = OSABI == FEXCore::HLE::SyscallOSABI::OS_GENERIC;
+  auto SyscallOp = _Syscall(Arguments[0], Arguments[1], Arguments[2], Arguments[3], Arguments[4], Arguments[5], Arguments[6],
+                            Generic ? InvalidNode : GetRelocatedPC(Op));
 
   // Generic ABI doesn't store result in RAX.
-  if (OSABI != FEXCore::HLE::SyscallOSABI::OS_GENERIC) {
+  if (!Generic) {
     StoreGPRRegister(X86State::REG_RAX, SyscallOp);
   }
 
   if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_BLOCK_END) {
-    // RIP could have been updated after coming back from the Syscall.
-    NewRIP = _LoadContextGPR(GPRSize, offsetof(FEXCore::Core::CPUState, rip));
-    ExitFunction(NewRIP);
+    if (Generic) {
+      // RIP could have been updated after coming back from the Syscall.
+      NewRIP = _LoadContextGPR(GPRSize, offsetof(FEXCore::Core::CPUState, rip));
+      ExitFunction(NewRIP);
+    } else {
+      // The state's RIP is the syscall's own until it returns (for a signal during it).
+      ExitRelocatedPC(Op);
+    }
   }
 }
 

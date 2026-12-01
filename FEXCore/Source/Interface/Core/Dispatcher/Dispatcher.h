@@ -89,6 +89,7 @@ private:
   uint64_t GuestSignal_SIGSEGV {};
 
   uint64_t PauseReturnInstruction {};
+  uint64_t SyscallAddress {};
   std::array<uint64_t, FallbackABI::FABI_UNKNOWN> ABIPointers {};
   /**  @} */
 

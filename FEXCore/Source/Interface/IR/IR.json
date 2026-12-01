@@ -326,9 +326,10 @@
       "CallbackReturn": {
         "HasSideEffects": true
       },
-      "GPR = Syscall GPR:$SyscallID, GPR:$Arg0, GPR:$Arg1, GPR:$Arg2, GPR:$Arg3, GPR:$Arg4, GPR:$Arg5": {
+      "GPR = Syscall GPR:$SyscallID, GPR:$Arg0, GPR:$Arg1, GPR:$Arg2, GPR:$Arg3, GPR:$Arg4, GPR:$Arg5, GPR:$ReturnRIP": {
         "HasSideEffects": true,
-        "Desc": ["Dispatches a guest syscall through to the SyscallHandler class"
+        "Desc": ["Dispatches a guest syscall through to the SyscallHandler class",
+                 "ReturnRIP: the instruction after it, where the arm64 dispatcher goes on when it made the call (Linux)"
                 ],
         "DestSize": "OpSize::i64Bit"
       },

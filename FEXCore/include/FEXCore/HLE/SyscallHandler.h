@@ -20,6 +20,12 @@ namespace FEXCore::HLE {
 struct SyscallArguments {
   static constexpr std::size_t MAX_ARGS = 7;
   uint64_t Argument[MAX_ARGS];
+
+  // On the host stack for a syscall the dispatcher makes (arm64 JIT on Linux): the arguments, then the address of the
+  // instruction after the syscall.
+  static constexpr std::size_t RETURN_RIP_OFFSET = MAX_ARGS * 8;
+  static constexpr std::size_t STACK_SIZE = 64;
+  static_assert(RETURN_RIP_OFFSET + 8 <= STACK_SIZE && STACK_SIZE % 16 == 0);
 };
 
 struct SyscallABI {
@@ -60,6 +66,9 @@ public:
   }
   virtual void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {}
   virtual void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {}
+  // Gives back the memory of old code buffers that only threads asleep in a syscall still hold
+  // (Context::ReleaseSleepersCodeBuffers, with every thread).
+  virtual void ReleaseSleepersCodeBuffers(FEXCore::Core::InternalThreadState* Thread) {}
   virtual void MarkOvercommitRange(uint64_t Start, uint64_t Length) {}
   virtual void UnmarkOvercommitRange(uint64_t Start, uint64_t Length) {}
   virtual ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) = 0;

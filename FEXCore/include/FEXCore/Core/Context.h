@@ -146,6 +146,9 @@ public:
   FEX_DEFAULT_VISIBILITY virtual void RetireCodeBuffersCodeRange(uint64_t Start, uint64_t Length) = 0;
   FEX_DEFAULT_VISIBILITY virtual void
   InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) = 0;
+  // Gives back the memory of old code buffers that only threads asleep in a syscall hold: they come back through the
+  // dispatcher and compile before they run any code. Threads is every thread; CodeInvalidationMutex is held exclusively.
+  FEX_DEFAULT_VISIBILITY virtual void ReleaseSleepersCodeBuffers(const fextl::vector<FEXCore::Core::InternalThreadState*>& Threads) = 0;
   FEX_DEFAULT_VISIBILITY virtual FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() = 0;
 
   FEX_DEFAULT_VISIBILITY virtual void

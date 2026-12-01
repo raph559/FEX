@@ -390,9 +390,26 @@ namespace CPU {
   }
 
   CodeBuffer::~CodeBuffer() {
+    ReleaseMemory();
+  }
+
+  void CodeBuffer::ReleaseMemory() {
+    if (MemoryReleased) {
+      return;
+    }
+    MemoryReleased = true;
     if (!HostAllocated || !JITMemory::Free(Ptr, AllocatedSize)) {
       FEXCore::Allocator::VirtualFree(Ptr, AllocatedSize);
     }
+  }
+
+  bool CPUBackend::KeepsForSignalHandler(const CodeBuffer* Buffer) const {
+    for (auto& Kept : SignalHandlerCodeBuffers) {
+      if (Kept.get() == Buffer) {
+        return true;
+      }
+    }
+    return false;
   }
 
   auto CodeBufferManager::AllocateNew(size_t Size) -> fextl::shared_ptr<CodeBuffer> {

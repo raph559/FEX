@@ -45,6 +45,7 @@ namespace CPU {
     uint8_t* Ptr;
     size_t AllocatedSize; // including guard page; see UsableSize()
     bool HostAllocated {}; // from the host (FEXCore/Utils/JITMemory.h): no guard page, given back to the host
+    bool MemoryReleased {}; // given back already: only threads that compile before running code still hold it
 
     fextl::unique_ptr<GuestToHostMap> LookupCache;
 
@@ -55,6 +56,9 @@ namespace CPU {
     CodeBuffer& operator=(CodeBuffer&&) = delete;
 
     ~CodeBuffer();
+
+    // Gives the code memory back before the last reference goes (ContextImpl::ReleaseSleepersCodeBuffers).
+    void ReleaseMemory();
 
     /// Returns the number of bytes available for storing code
     size_t UsableSize() const {
@@ -182,6 +186,13 @@ namespace CPU {
     // The returned reference should be kept alive carefully to avoid early deletion of resources.
     [[nodiscard]]
     fextl::shared_ptr<CodeBuffer> CheckCodeBufferUpdate();
+
+    // For another thread holding CodeInvalidationMutex exclusively: the buffer this thread runs code from, and whether
+    // it keeps Buffer for a signal handler it is in.
+    const CodeBuffer* GetCurrentCodeBuffer() const {
+      return CurrentCodeBuffer.get();
+    }
+    bool KeepsForSignalHandler(const CodeBuffer* Buffer) const;
 
   protected:
     // Max spill slot size in bytes. We need at most 32 bytes

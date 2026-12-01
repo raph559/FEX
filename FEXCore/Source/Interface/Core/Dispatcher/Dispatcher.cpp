@@ -94,6 +94,8 @@ void Dispatcher::EmitDispatcher() {
   str(ARMEmitter::XReg::x0, STATE_PTR(CpuStateFrame, ReturningStackLocation));
 
   ARMEmitter::ForwardLabel CompileSingleStep;
+  ARMEmitter::BiDirectionalLabel LoopTopFillSRA {};
+  (void)Bind(&LoopTopFillSRA);
   AbsoluteLoopTopAddressFillSRA = GetCursorAddress<uint64_t>();
 
   FillStaticRegs();
@@ -460,6 +462,40 @@ void Dispatcher::EmitDispatcher() {
     PauseReturnInstruction = GetCursorAddress<uint64_t>();
     // Fault to start running again
     hlt(0);
+  }
+
+  {
+    // A guest syscall, for the JIT's Syscall op (Linux): the block spilled every static register, put the arguments
+    // and the address of the next instruction on the stack, and jumped here. The handler returns here, never into the
+    // block: a thread asleep in a syscall runs no code of a code buffer when it wakes, so the buffer may be given back
+    // meanwhile (ContextImpl::ReleaseSleepersCodeBuffers).
+    SyscallAddress = GetCursorAddress<uint64_t>();
+
+    // Every static register is in the state: the value the signal handler checks to see if we are in a syscall.
+    LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, 0xFFFF | FEXCore::Core::CpuStateFrame::DISPATCHER_SYSCALL);
+    str(ARMEmitter::XReg::x0, STATE_PTR(CpuStateFrame, InSyscallInfo));
+
+    ldr(ARMEmitter::XReg::x0, STATE_PTR(CpuStateFrame, Pointers.SyscallHandlerObj));
+    ldr(ARMEmitter::XReg::x3, STATE_PTR(CpuStateFrame, Pointers.SyscallHandlerFunc));
+    mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, STATE.R());
+    add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r2, ARMEmitter::Reg::rsp, 0);
+    blr(ARMEmitter::Reg::r3);
+
+    ldr(ARMEmitter::XReg::x2, ARMEmitter::Reg::rsp, FEXCore::HLE::SyscallArguments::RETURN_RIP_OFFSET);
+    add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, FEXCore::HLE::SyscallArguments::STACK_SIZE);
+    if (!CTX->Config.Is64BitMode) {
+      // A 32-bit register write clears the upper half.
+      mov(ARMEmitter::Size::i32Bit, ARMEmitter::Reg::r0, ARMEmitter::Reg::r0);
+    }
+    str(ARMEmitter::XReg::x0, STATE_PTR(CpuStateFrame, State.gregs[X86State::REG_RAX]));
+    str(ARMEmitter::XReg::x2, STATE_PTR(CpuStateFrame, State.rip));
+    str(ARMEmitter::XReg::zr, STATE_PTR(CpuStateFrame, InSyscallInfo));
+    // Pairs with the barrier in ReleaseSleepersCodeBuffers: either it saw this thread out of its syscall, or this
+    // thread sees the caches it cleared (and compiles before it runs any code).
+    dmb(ARMEmitter::BarrierScope::ISH);
+
+    LoadConstant(ARMEmitter::Size::i64Bit, ENTRY_FILL_SRA_SINGLE_INST_REG, 0);
+    (void)b(&LoopTopFillSRA);
   }
 
   {
@@ -2644,6 +2680,7 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) 
     Ptrs.F64FYL2XP1Handler = F64FYL2XP1HandlerAddress;
     Ptrs.F64FPREMHandler = F64FPREMHandlerAddress;
     Ptrs.F64FPREM1Handler = F64FPREM1HandlerAddress;
+    Ptrs.DispatcherSyscall = SyscallAddress;
 
     // Fill in the fallback handlers
     InterpreterOps::FillFallbackIndexPointers(Ptrs.FallbackHandlerPointers, &ABIPointers[0]);
