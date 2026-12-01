@@ -40,6 +40,12 @@ inline T* Writable(T* Address) {
   return reinterpret_cast<T*>(Writable(reinterpret_cast<uintptr_t>(Address)));
 }
 
+// The distance for a code buffer starting at Base: 0 for one FEX allocated itself.
+inline intptr_t WriteDeltaFor(const void* Base) {
+  auto Address = reinterpret_cast<uintptr_t>(Base);
+  return static_cast<intptr_t>(Writable(Address) - Address);
+}
+
 inline bool RunsNative() {
   return HostMode.load(std::memory_order_relaxed) & HOST_RUNS_NATIVE;
 }

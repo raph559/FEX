@@ -700,7 +700,7 @@ void Arm64JITCore::ClearCache() {
 
   auto CodeBuffer = GetEmptyCodeBuffer();
   SetBuffer(CodeBuffer->Ptr, CodeBuffer->AllocatedSize);
-  SetWriteDelta(JITMemory::WriteDelta.load(std::memory_order_relaxed));
+  SetWriteDelta(JITMemory::WriteDeltaFor(CodeBuffer->Ptr));
   EmitDetectionString();
 
   ThreadState->LookupCache->ChangeGuestToHostMapping(*PrevCodeBuffer, *CurrentCodeBuffer->LookupCache, lk);
@@ -1116,7 +1116,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
 
       // NOTE: 16-byte alignment of the new cursor offset must be preserved for block linking records
       SetBuffer(CurrentCodeBuffer->Ptr, CurrentCodeBuffer->AllocatedSize);
-      SetWriteDelta(JITMemory::WriteDelta.load(std::memory_order_relaxed));
+      SetWriteDelta(JITMemory::WriteDeltaFor(CurrentCodeBuffer->Ptr));
       SetCursorOffset(CodeBuffers.LatestOffset);
       Align16B();
       if ((GetCursorOffset() + TempSize) > CurrentCodeBuffer->UsableSize()) {

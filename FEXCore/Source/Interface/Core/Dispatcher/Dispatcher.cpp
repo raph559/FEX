@@ -45,7 +45,7 @@ static void* AllocateDispatcherCode() {
 Dispatcher::Dispatcher(FEXCore::Context::ContextImpl* ctx)
   : Arm64Emitter(ctx, AllocateDispatcherCode(), MAX_DISPATCHER_CODE_SIZE)
   , CTX {ctx} {
-  SetWriteDelta(JITMemory::WriteDelta.load(std::memory_order_relaxed));
+  SetWriteDelta(JITMemory::WriteDeltaFor(reinterpret_cast<void*>(GetBufferBase())));
   EmitDispatcher();
 
   FEXCore::Allocator::VirtualName("FEXMem_Misc", reinterpret_cast<void*>(GetBufferBase()), MAX_DISPATCHER_CODE_SIZE);
