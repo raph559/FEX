@@ -19,6 +19,7 @@ $end_info$
 #include <sys/shm.h>
 
 #include "LinuxSyscalls/Syscalls.h"
+#include <FEXCore/Utils/JITMemory.h>
 #include "LinuxSyscalls/SignalDelegator.h"
 
 #include <FEXCore/Debug/InternalThreadState.h>
@@ -114,6 +115,7 @@ bool SyscallHandler::HandleSegfault(FEXCore::Core::InternalThreadState* Thread, 
     }
 
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
+    FEXCore::JITMemory::Stats.WriteFaults.fetch_add(1, std::memory_order_relaxed);
 
     auto CTX = Thread->CTX;
     if (CTX->IsAddressInCodeBuffer(Thread, ArchHelpers::Context::GetPc(ucontext)) && !CTX->IsCurrentBlockSingleInst(Thread) &&

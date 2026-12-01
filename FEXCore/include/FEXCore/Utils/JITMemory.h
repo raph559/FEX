@@ -22,6 +22,20 @@ enum : uint32_t {
 };
 
 inline std::atomic<intptr_t> WriteDelta {0};
+
+// What FEX's compiler did, read by the host (0x4d46(4, &Stats)) to report it. The layout is the host's to read:
+// eight 64-bit counters, only ever added to.
+struct CompilerStats {
+  std::atomic<uint64_t> Version {1};
+  std::atomic<uint64_t> Compiled {};   // blocks compiled
+  std::atomic<uint64_t> CompileNs {};  // time spent compiling them
+  std::atomic<uint64_t> CodeBytes {};  // host code they took
+  std::atomic<uint64_t> Reused {};     // dropped after a write to their page, used again as their bytes were unchanged
+  std::atomic<uint64_t> WriteFaults {}; // writes to pages holding compiled code
+  std::atomic<uint64_t> Clears {};      // full code buffers thrown away
+  std::atomic<uint64_t> Spare {};
+};
+inline CompilerStats Stats;
 inline std::atomic<uint32_t> HostMode {0};
 // The span of what the host gave: the distance applies there only. Memory FEX allocates itself, once the host has
 // no room left, is written where it runs.
@@ -71,6 +85,7 @@ inline void QueryHost() {
   if (Mode >= 0) {
     WriteDelta.store(Delta, std::memory_order_relaxed);
     HostMode.store(static_cast<uint32_t>(Mode), std::memory_order_relaxed);
+    HostCall(4, reinterpret_cast<long>(&Stats));
   }
 }
 

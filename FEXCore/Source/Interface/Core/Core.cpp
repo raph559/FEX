@@ -9,6 +9,7 @@ $end_info$
 */
 
 #include <FEXCore/Utils/JITMemory.h>
+#include <time.h>
 #include <cstdint>
 #ifdef ZYDIS_DISASSEMBLER
 #include <Zydis/Zydis.h>
@@ -928,6 +929,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
       if (HashBlockSource(Retired->Source->Ranges) == Retired->Source->Hash) {
         Thread->LookupCache->AddBlockMapping(Thread, GuestRIP, Retired->CodePages, reinterpret_cast<void*>(Retired->HostCode),
                                              Retired->Source);
+        JITMemory::Stats.Reused.fetch_add(1, std::memory_order_relaxed);
         return Retired->HostCode;
       }
     }
@@ -936,7 +938,17 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   // Accumulate a JIT count now, as even if another thread raced us, it should count as a compile.
   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITCount, 1);
 
+  timespec CompileStart {}, CompileEnd {};
+  clock_gettime(CLOCK_MONOTONIC, &CompileStart);
   auto [CompiledCode, DebugData, StartAddr, Length, NeedsAddGuestCodeRanges] = CompileCode(Thread, GuestRIP, MaxInst);
+  clock_gettime(CLOCK_MONOTONIC, &CompileEnd);
+  if (DebugData) {
+    JITMemory::Stats.Compiled.fetch_add(1, std::memory_order_relaxed);
+    JITMemory::Stats.CodeBytes.fetch_add(CompiledCode.Size, std::memory_order_relaxed);
+  }
+  JITMemory::Stats.CompileNs.fetch_add((CompileEnd.tv_sec - CompileStart.tv_sec) * 1000000000ull + CompileEnd.tv_nsec -
+                                         CompileStart.tv_nsec,
+                                       std::memory_order_relaxed);
   auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
   if (CodePtr == nullptr) {
     return 0;

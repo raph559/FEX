@@ -699,6 +699,7 @@ void Arm64JITCore::ClearCache() {
   auto lk = PrevCodeBuffer->LookupCache->AcquireWriteLock();
 
   auto CodeBuffer = GetEmptyCodeBuffer();
+  JITMemory::Stats.Clears.fetch_add(1, std::memory_order_relaxed);
   SetBuffer(CodeBuffer->Ptr, CodeBuffer->AllocatedSize);
   SetWriteDelta(JITMemory::WriteDeltaFor(CodeBuffer->Ptr));
   EmitDetectionString();
