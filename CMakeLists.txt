@@ -628,7 +628,15 @@ endif()
 
 if (BUILD_THUNKS)
   set(FEX_PROJECT_SOURCE_DIR ${PROJECT_SOURCE_DIR})
-  add_subdirectory(ThunkLibs/Generator)
+  # thunkgen runs at build time: when cross-compiling, give one built for the build machine. The host libraries are
+  # then analysed for the target with THUNKGEN_EXTRA_FLAGS=--target=<triple>.
+  set(THUNKGEN_EXECUTABLE "" CACHE FILEPATH "A thunkgen that runs on the build machine, for cross-compiling")
+  if (THUNKGEN_EXECUTABLE)
+    add_executable(thunkgen IMPORTED GLOBAL)
+    set_target_properties(thunkgen PROPERTIES IMPORTED_LOCATION "${THUNKGEN_EXECUTABLE}")
+  else()
+    add_subdirectory(ThunkLibs/Generator)
+  endif()
 
   # Thunk targets for both host libraries and IDE integration
   add_subdirectory(ThunkLibs/HostLibs)
