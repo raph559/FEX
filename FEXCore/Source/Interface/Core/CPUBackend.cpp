@@ -353,7 +353,18 @@ namespace CPU {
 
   CodeBuffer::CodeBuffer(size_t Size)
     : AllocatedSize(Size) {
-    Ptr = static_cast<uint8_t*>(JITMemory::Allocate(Size));
+    // Memory from the host runs faster: with no room left for this size, a smaller buffer from it is better than
+    // FEX's own memory (on iOS the host translates code there instead of running it).
+    Ptr = nullptr;
+    for (size_t Try = Size; !Ptr && Try >= INITIAL_CODE_SIZE; Try /= 2) {
+      Ptr = static_cast<uint8_t*>(JITMemory::Allocate(Try));
+      if (Ptr) {
+        AllocatedSize = Try;
+      }
+      if (!JITMemory::HostAllocates()) {
+        break;
+      }
+    }
     HostAllocated = Ptr != nullptr;
     if (!HostAllocated) {
       Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
