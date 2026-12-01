@@ -499,6 +499,11 @@ void ContextImpl::ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, boo
   if (NewCodeBuffer) {
     // Allocate new CodeBuffer + L3 LookupCache and clear L1+L2 caches
     Thread->CPUBackend->ClearCache();
+    // The host's code memory is limited: the old buffer is given back only once no thread holds it, and threads that
+    // run code they compiled earlier would hold it for good. Done at the next compile, outside this one's lock.
+    if (JITMemory::HostAllocates()) {
+      Thread->LeaveOldCodeBuffers = true;
+    }
   } else {
     // Clear L1+L2 cache of this thread, and clear L3 cache across any threads using it
     auto lk = Thread->LookupCache->AcquireWriteLock();
@@ -902,6 +907,13 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   }
 
   auto Thread = Frame->Thread;
+  if (Thread->LeaveOldCodeBuffers) {
+    Thread->LeaveOldCodeBuffers = false;
+    // Every block of every buffer is dropped, with its links, and every thread's caches are cleared: threads come
+    // back here, compile into the newest buffer and let go of the older ones, which return to the host.
+    SyscallHandler->InvalidateGuestCodeRange(Thread, 0, Config.VirtualMemSize);
+    JITMemory::Stats.Spare.fetch_add(1, std::memory_order_relaxed);
+  }
   FEXCORE_PROFILE_SCOPED("CompileBlock");
   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedJITTime);
 

@@ -114,6 +114,9 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
   // The low address of the call-ret stack allocation (not including guard pages)
   void* CallRetStackBase {};
 
+  // Set when this thread started a new code buffer: at its next compile it sends every thread out of the older ones.
+  bool LeaveOldCodeBuffers {};
+
   uintptr_t JITGuardPage {};
   uint64_t JITGuardOverflowArgument {};
   FEXCore::UncheckedLongJump::JumpBuf RestartJump;

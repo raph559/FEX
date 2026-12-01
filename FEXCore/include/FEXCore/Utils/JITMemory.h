@@ -33,7 +33,7 @@ struct CompilerStats {
   std::atomic<uint64_t> Reused {};     // dropped after a write to their page, used again as their bytes were unchanged
   std::atomic<uint64_t> WriteFaults {}; // writes to pages holding compiled code
   std::atomic<uint64_t> Clears {};      // full code buffers thrown away
-  std::atomic<uint64_t> Spare {};
+  std::atomic<uint64_t> Spare {};       // times every thread was sent out of the older code buffers
 };
 inline CompilerStats Stats;
 inline std::atomic<uint32_t> HostMode {0};
