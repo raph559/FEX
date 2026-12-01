@@ -16,6 +16,7 @@
 #include <FEXCore/fextl/map.h>
 #include <FEXHeaderUtils/Syscalls.h>
 
+#include <algorithm>
 #include <array>
 #include <dlfcn.h>
 #include <elf.h>
@@ -820,13 +821,17 @@ VDSOMapping LoadVDSOThunks(FEXCore::Core::InternalThreadState* Thread, bool Is64
       auto PageSize = sysconf(_SC_PAGESIZE);
       PageSize = PageSize > 0 ? PageSize : FEXCore::Utils::FEX_PAGE_SIZE;
 
-      // Scan top down and try to allocate a location
+      // Scan top down and try to allocate a location, 1 MiB at a time: where the host gives no address space between
+      // the top computed from VABits and its real one (iOS without the increased memory limit: 58 GiB), going down a
+      // page at a time took 15 million tries.
+      const uint64_t Step = std::max<uint64_t>(PageSize, 1ULL << 20);
+      VDSOHint &= ~(Step - 1);
       void* VDSOPointerBase {};
       do {
         VDSOPointerBase = Handler->GuestMmap(Is64Bit, Thread, reinterpret_cast<void*>(VDSOHint), Mapping.VDSOSize, PROT_READ | PROT_EXEC,
                                              MAP_FIXED_NOREPLACE | MAP_SHARED, VDSOFD, 0);
         // Scan-downward until we fit.
-        VDSOHint -= PageSize;
+        VDSOHint -= Step;
       } while (FEX::HLE::HasSyscallError(VDSOPointerBase) && static_cast<int64_t>(VDSOHint) > 0);
 
       if (FEX::HLE::HasSyscallError(VDSOPointerBase)) {

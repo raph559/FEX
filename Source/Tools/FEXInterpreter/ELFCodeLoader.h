@@ -469,15 +469,14 @@ public:
       StackHint = 0x1'0000'0000ULL - FULL_STACK_SIZE;
     }
 
-    auto PageSize = sysconf(_SC_PAGESIZE);
-    PageSize = PageSize > 0 ? PageSize : FEXCore::Utils::FEX_PAGE_SIZE;
-
     do {
       // Allocate the base of the full 128MB stack range.
       StackPointerBase = Handler->GuestMmap(Thread, reinterpret_cast<void*>(StackHint), FULL_STACK_SIZE, PROT_NONE,
                                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_GROWSDOWN | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-      // Scan-downward until we fit.
-      StackHint -= PageSize;
+      // Scan-downward until we fit, by the stack region's own size: where the host gives no address space between
+      // the top computed from VABits and its real one (iOS without the increased memory limit: 58 GiB), going down a
+      // page at a time took 15 million tries.
+      StackHint -= FULL_STACK_SIZE;
     } while (FEX::HLE::HasSyscallError(StackPointerBase) && static_cast<int64_t>(StackHint) > 0);
 
     if (FEX::HLE::HasSyscallError(StackPointerBase)) {
