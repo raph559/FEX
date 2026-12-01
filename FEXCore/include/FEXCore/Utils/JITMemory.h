@@ -46,6 +46,10 @@ inline intptr_t WriteDeltaFor(const void* Base) {
   return static_cast<intptr_t>(Writable(Address) - Address);
 }
 
+inline bool HostAllocates() {
+  return HostMode.load(std::memory_order_relaxed) & HOST_ALLOCATES;
+}
+
 inline bool RunsNative() {
   return HostMode.load(std::memory_order_relaxed) & HOST_RUNS_NATIVE;
 }

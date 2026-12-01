@@ -422,9 +422,10 @@ namespace CPU {
 
   fextl::shared_ptr<CodeBuffer> CodeBufferManager::GetLatest() {
     if (!Latest) {
-      if (FEXCore::Config::Get_ENABLECODECACHINGWIP()) {
+      if (FEXCore::Config::Get_ENABLECODECACHINGWIP() || JITMemory::HostAllocates()) {
         // Start with a larger code buffer to avoid resizes that would discard
-        // code loaded from caches
+        // code loaded from caches. Memory from the host is already set aside: each resize would only throw away
+        // every block compiled so far.
         AllocateNew(MAX_CODE_SIZE);
       } else {
         AllocateNew(INITIAL_CODE_SIZE);
