@@ -9,6 +9,7 @@ $end_info$
 #include "Interface/Core/JIT/JITClass.h"
 
 #include <FEXCore/Core/Thunks.h>
+#include <FEXCore/Utils/JITMemory.h>
 
 namespace FEXCore::CPU {
 uint64_t GetNamedSymbolLiteral(FEXCore::Context::ContextImpl& CTX, FEXCore::CPU::RelocNamedSymbolLiteral::NamedSymbol Op) {
@@ -27,6 +28,10 @@ void Arm64JITCore::InsertNamedThunkRelocation(ARMEmitter::Register Reg, const IR
   MoveABI.NamedThunkMove.RegisterIndex = Reg.Idx();
 
   uint64_t Pointer = reinterpret_cast<uint64_t>(EmitterCTX->ThunkHandler->LookupThunk(Sum));
+  // A host that runs this code itself gives the address it is to call the thunk at.
+  if (Pointer != ~0ULL) {
+    Pointer = JITMemory::HostCallable(Pointer);
+  }
 
   // Pointers are required to fit within 48-bit VA space.
   // TODO: Force 6-byte `MaxSize`, with zext extension to 64-bit. Current code not smart enough to handle negatives.

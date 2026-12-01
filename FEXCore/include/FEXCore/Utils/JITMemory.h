@@ -23,14 +23,21 @@ enum : uint32_t {
 
 inline std::atomic<intptr_t> WriteDelta {0};
 inline std::atomic<uint32_t> HostMode {0};
+// The span of what the host gave: the distance applies there only. Memory FEX allocates itself, once the host has
+// no room left, is written where it runs.
+inline std::atomic<uintptr_t> HostLow {UINTPTR_MAX};
+inline std::atomic<uintptr_t> HostHigh {0};
+
+inline uintptr_t Writable(uintptr_t Address) {
+  if (Address < HostLow.load(std::memory_order_relaxed) || Address >= HostHigh.load(std::memory_order_relaxed)) {
+    return Address;
+  }
+  return Address + WriteDelta.load(std::memory_order_relaxed);
+}
 
 template<typename T>
 inline T* Writable(T* Address) {
-  return reinterpret_cast<T*>(reinterpret_cast<uintptr_t>(Address) + WriteDelta.load(std::memory_order_relaxed));
-}
-
-inline uintptr_t Writable(uintptr_t Address) {
-  return Address + WriteDelta.load(std::memory_order_relaxed);
+  return reinterpret_cast<T*>(Writable(reinterpret_cast<uintptr_t>(Address)));
 }
 
 inline bool RunsNative() {
@@ -63,7 +70,13 @@ inline void* Allocate(size_t Size) {
     return nullptr;
   }
   long Ptr = HostCall(1, static_cast<long>(Size));
-  return Ptr < 0 && Ptr > -4096 ? nullptr : reinterpret_cast<void*>(Ptr);
+  if (Ptr < 0 && Ptr > -4096) {
+    return nullptr;
+  }
+  uintptr_t Low = static_cast<uintptr_t>(Ptr), High = Low + Size;
+  for (uintptr_t Seen = HostLow.load(); Low < Seen && !HostLow.compare_exchange_weak(Seen, Low);) {}
+  for (uintptr_t Seen = HostHigh.load(); High > Seen && !HostHigh.compare_exchange_weak(Seen, High);) {}
+  return reinterpret_cast<void*>(Ptr);
 }
 
 // True when the host took it back (it had allocated it).
