@@ -37,8 +37,13 @@ static void SleepThread(FEXCore::Context::ContextImpl* CTX, FEXCore::Core::CpuSt
 
 constexpr size_t MAX_DISPATCHER_CODE_SIZE = FEXCore::Utils::FEX_PAGE_SIZE * 4;
 
+static void* AllocateDispatcherCode() {
+  void* Ptr = JITMemory::Allocate(MAX_DISPATCHER_CODE_SIZE);
+  return Ptr ? Ptr : FEXCore::Allocator::VirtualAlloc(MAX_DISPATCHER_CODE_SIZE, true);
+}
+
 Dispatcher::Dispatcher(FEXCore::Context::ContextImpl* ctx)
-  : Arm64Emitter(ctx, FEXCore::Allocator::VirtualAlloc(MAX_DISPATCHER_CODE_SIZE, true), MAX_DISPATCHER_CODE_SIZE)
+  : Arm64Emitter(ctx, AllocateDispatcherCode(), MAX_DISPATCHER_CODE_SIZE)
   , CTX {ctx} {
   SetWriteDelta(JITMemory::WriteDelta.load(std::memory_order_relaxed));
   EmitDispatcher();
@@ -48,7 +53,7 @@ Dispatcher::Dispatcher(FEXCore::Context::ContextImpl* ctx)
 
 Dispatcher::~Dispatcher() {
   auto BufferSize = GetBufferSize();
-  if (BufferSize) {
+  if (BufferSize && !JITMemory::Free(GetBufferBase(), BufferSize)) {
     FEXCore::Allocator::VirtualFree(GetBufferBase(), BufferSize);
   }
 }
@@ -591,14 +596,14 @@ void Dispatcher::EmitDispatcher() {
   (void)Bind(&l_CTX);
   dc64(reinterpret_cast<uintptr_t>(CTX));
   (void)Bind(&l_Sleep);
-  dc64(reinterpret_cast<uint64_t>(SleepThread));
+  dc64(JITMemory::HostCallable(reinterpret_cast<uint64_t>(SleepThread)));
   (void)Bind(&l_CompileBlock);
   FEXCore::Utils::MemberFunctionToPointerCast PMFCompileBlock(&FEXCore::Context::ContextImpl::CompileBlock);
-  dc64(PMFCompileBlock.GetConvertedPointer());
+  dc64(JITMemory::HostCallable(PMFCompileBlock.GetConvertedPointer()));
   (void)Bind(&l_CompileSingleStep);
 
   FEXCore::Utils::MemberFunctionToPointerCast PMFCompileSingleStep(&FEXCore::Context::ContextImpl::CompileSingleStep);
-  dc64(PMFCompileSingleStep.GetConvertedPointer());
+  dc64(JITMemory::HostCallable(PMFCompileSingleStep.GetConvertedPointer()));
 
   Start = reinterpret_cast<uint64_t>(DispatchPtr);
   End = GetCursorAddress<uint64_t>();
@@ -2642,6 +2647,9 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) 
 
     // Fill in the fallback handlers
     InterpreterOps::FillFallbackIndexPointers(Ptrs.FallbackHandlerPointers, &ABIPointers[0]);
+    for (auto& Info : Ptrs.FallbackHandlerPointers) {
+      Info.Func = JITMemory::HostCallable(Info.Func);
+    }
   }
 }
 

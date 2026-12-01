@@ -44,6 +44,7 @@ namespace CPU {
   struct CodeBuffer {
     uint8_t* Ptr;
     size_t AllocatedSize; // including guard page; see UsableSize()
+    bool HostAllocated {}; // from the host (FEXCore/Utils/JITMemory.h): no guard page, given back to the host
 
     fextl::unique_ptr<GuestToHostMap> LookupCache;
 

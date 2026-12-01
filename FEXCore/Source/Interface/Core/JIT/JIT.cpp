@@ -674,6 +674,13 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
     Ptrs.ExitFunctionLink = reinterpret_cast<uintptr_t>(&Arm64JITCore::ExitFunctionLink);
     Ptrs.LUDIV = reinterpret_cast<uint64_t>(LUDIV);
     Ptrs.LDIV = reinterpret_cast<uint64_t>(LDIV);
+
+    // A host that runs this code itself gives the addresses it is to call FEX's functions at.
+    for (auto* Function : {&Ptrs.PrintValue, &Ptrs.PrintVectorValue, &Ptrs.PrintMsgValue, &Ptrs.ThreadRemoveCodeEntryFromJIT,
+                           &Ptrs.MonoBackpatcherWrite, &Ptrs.CPUIDFunction, &Ptrs.XCRFunction, &Ptrs.SyscallHandlerFunc,
+                           &Ptrs.ExitFunctionLink, &Ptrs.LUDIV, &Ptrs.LDIV}) {
+      *Function = JITMemory::HostCallable(*Function);
+    }
   }
 
   CurrentCodeBuffer = CodeBuffers.GetLatest();

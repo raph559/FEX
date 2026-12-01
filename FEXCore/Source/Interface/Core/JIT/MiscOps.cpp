@@ -6,6 +6,7 @@ $end_info$
 */
 
 #ifndef _WIN32
+#include <FEXCore/Utils/JITMemory.h>
 #include <syscall.h>
 #endif
 
@@ -240,6 +241,10 @@ DEF_OP(ProcessorID) {
     ERROR_AND_DIE_FMT("Unsupported");
   }
 #else
+  if (JITMemory::RunsNative()) {
+    mov(ARMEmitter::Size::i64Bit, GetReg(Node), ARMEmitter::Reg::zr);
+    return;
+  }
   // We always need to spill x8 since we can't know if it is live at this SSA location
   uint32_t SpillMask = 1U << 8;
 

@@ -1,17 +1,28 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #if defined(__linux__) && defined(__aarch64__)
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
 
+// Pinguin runs FEX on iOS, where the only executable memory is what a debugger authorised, and where one mapping is
+// never writable and executable at once. It answers its private system call 0x4d46:
+//   0x4d46(0, &Delta)       the modes below, and the distance from code to where it is written
+//   0x4d46(1, Size)         code memory from the host (its address, where the code runs), or -errno
+//   0x4d46(2, Ptr, Size)    gives it back; -EINVAL when the host did not allocate Ptr
+//   0x4d46(3, Function)     an address JIT code can call Function at (when the host runs JIT code itself)
+// Anything else refuses the call (ENOSYS), and FEX keeps its own allocations with a distance of 0.
 namespace FEXCore::JITMemory {
-// Where JIT code is written when it does not run where it is written. Pinguin, which runs FEX on iOS, gives FEX's
-// executable memory as an executable view and a writable one at a fixed distance (iOS never lets one mapping be both);
-// elsewhere the distance is 0. Set once at start-up, before any code is emitted.
+enum : uint32_t {
+  HOST_ALLOCATES = 1,   // code buffers come from the host
+  HOST_RUNS_NATIVE = 2, // the host runs the JIT's code as it is: calls out to FEX's own code go through HostCallable
+};
+
 inline std::atomic<intptr_t> WriteDelta {0};
+inline std::atomic<uint32_t> HostMode {0};
 
 template<typename T>
 inline T* Writable(T* Address) {
@@ -22,13 +33,53 @@ inline uintptr_t Writable(uintptr_t Address) {
   return Address + WriteDelta.load(std::memory_order_relaxed);
 }
 
-// Asks the host for the distance: Pinguin answers its private system call 0x4d46 with it; Linux refuses it (ENOSYS).
-inline void QueryHost() {
+inline bool RunsNative() {
+  return HostMode.load(std::memory_order_relaxed) & HOST_RUNS_NATIVE;
+}
+
 #if defined(__linux__) && defined(__aarch64__)
-  intptr_t Delta = 0;
-  if (::syscall(0x4d46, &Delta) == 0) {
-    WriteDelta.store(Delta, std::memory_order_relaxed);
-  }
+inline long HostCall(long Op, long A = 0, long B = 0) {
+  return ::syscall(0x4d46, Op, A, B);
+}
+#else
+inline long HostCall(long, long = 0, long = 0) {
+  return -1;
+}
 #endif
+
+// Once, before any code buffer exists.
+inline void QueryHost() {
+  intptr_t Delta = 0;
+  long Mode = HostCall(0, reinterpret_cast<long>(&Delta));
+  if (Mode >= 0) {
+    WriteDelta.store(Delta, std::memory_order_relaxed);
+    HostMode.store(static_cast<uint32_t>(Mode), std::memory_order_relaxed);
+  }
+}
+
+// Code memory from the host, or nullptr: the caller then allocates its own.
+inline void* Allocate(size_t Size) {
+  if (!(HostMode.load(std::memory_order_relaxed) & HOST_ALLOCATES)) {
+    return nullptr;
+  }
+  long Ptr = HostCall(1, static_cast<long>(Size));
+  return Ptr < 0 && Ptr > -4096 ? nullptr : reinterpret_cast<void*>(Ptr);
+}
+
+// True when the host took it back (it had allocated it).
+inline bool Free(void* Ptr, size_t Size) {
+  if (!(HostMode.load(std::memory_order_relaxed) & HOST_ALLOCATES)) {
+    return false;
+  }
+  return HostCall(2, reinterpret_cast<long>(Ptr), static_cast<long>(Size)) == 0;
+}
+
+// Where JIT code calls one of FEX's functions.
+inline uint64_t HostCallable(uint64_t Function) {
+  if (!RunsNative() || !Function) {
+    return Function;
+  }
+  long Thunk = HostCall(3, static_cast<long>(Function));
+  return Thunk < 0 && Thunk > -4096 ? Function : static_cast<uint64_t>(Thunk);
 }
 } // namespace FEXCore::JITMemory
