@@ -167,9 +167,12 @@ namespace CPU {
      *
      * @return Information about the compiled code block.
      */
+    using BeforeCommitFn = bool (*)(void*);
+
     [[nodiscard]]
     virtual CompiledCode CompileCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
-                                     FEXCore::Core::DebugData* DebugData, bool CheckTF) = 0;
+                                     FEXCore::Core::DebugData* DebugData, bool CheckTF,
+                                     BeforeCommitFn BeforeCommit = nullptr, void* BeforeCommitCtx = nullptr) = 0;
 
     virtual fextl::vector<FEXCore::CPU::Relocation> TakeRelocations(uint64_t GuestBaseAddress) = 0;
 

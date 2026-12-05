@@ -75,7 +75,7 @@ public:
   }
 
   void ResetExecutableRangeCache() {
-    ExecutableRangeBase = ExecutableRangeEnd = 0;
+    ExecutableRangeCacheDirty.store(true, std::memory_order_release);
   }
 
 private:
@@ -122,6 +122,7 @@ private:
   Utils::PoolBufferWithTimedRetirement<FEXCore::X86Tables::DecodedInst*, 5000, 500> PoolObject;
   size_t DecodedSize {};
 
+  std::atomic<bool> ExecutableRangeCacheDirty {false};
   uint64_t ExecutableRangeBase {};
   uint64_t ExecutableRangeEnd {};
   bool ExecutableRangeWritable {};

@@ -89,6 +89,10 @@ Decoder::Decoder(FEXCore::Core::InternalThreadState* Thread)
 }
 
 bool Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
+  if (ExecutableRangeCacheDirty.load(std::memory_order_relaxed) &&
+      ExecutableRangeCacheDirty.exchange(false, std::memory_order_acquire)) {
+    ExecutableRangeBase = ExecutableRangeEnd = 0;
+  }
   while (Address < ExecutableRangeBase || Address + Size > ExecutableRangeEnd) {
     auto RangeInfo = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, Address);
     ExecutableRangeBase = RangeInfo.Base;

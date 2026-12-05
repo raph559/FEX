@@ -367,7 +367,45 @@ public:
     FEX_CONFIG_OPT(MonoHacks, MONOHACKS);
   } Config;
 
+  FEXCore::Utils::WritePriorityMutex::Mutex ForkCompileMutex {};
   FEXCore::Utils::WritePriorityMutex::Mutex CodeInvalidationMutex {};
+  FEXCore::Utils::WritePriorityMutex::Mutex ForceTSOMutex {};
+  std::atomic<bool> HasForceTSOInfo {false};
+
+  static constexpr size_t INVALIDATION_LOG_SIZE = 64;
+  struct InvalidationRecord {
+    uint64_t Start;
+    uint64_t End;
+  };
+  std::atomic<uint64_t> InvalidationEpoch {0};
+  InvalidationRecord InvalidationLog[INVALIDATION_LOG_SIZE] {};
+
+  void RecordInvalidation(uint64_t Start, uint64_t Length) {
+    const uint64_t End = (Length > UINT64_MAX - Start) ? UINT64_MAX : Start + Length;
+    const uint64_t Idx = InvalidationEpoch.load(std::memory_order_relaxed);
+    InvalidationLog[Idx & (INVALIDATION_LOG_SIZE - 1)] = {Start, End};
+    InvalidationEpoch.store(Idx + 1, std::memory_order_release);
+  }
+
+  bool HasOverlappingInvalidation(uint64_t SinceEpoch, const fextl::set<uint64_t>& Pages) const {
+    const uint64_t Now = InvalidationEpoch.load(std::memory_order_acquire);
+    if (Now == SinceEpoch) {
+      return false;
+    }
+    if (Now - SinceEpoch > INVALIDATION_LOG_SIZE) {
+      return true;
+    }
+    for (uint64_t e = SinceEpoch; e < Now; ++e) {
+      const auto& Rec = InvalidationLog[e & (INVALIDATION_LOG_SIZE - 1)];
+      for (uint64_t Page : Pages) {
+        const uint64_t PageEnd = Page + FEXCore::Utils::FEX_PAGE_SIZE;
+        if (Rec.Start < PageEnd && Page < Rec.End) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
 
   uint32_t StrictSplitLockMutex {};
 
@@ -412,8 +450,14 @@ public:
     uint64_t Length;
     bool NeedsAddGuestCodeRanges;
   };
+  struct UnlockedCompileState {
+    std::shared_lock<FEXCore::Utils::WritePriorityMutex::Mutex>* InvalLock {};
+    bool Invalidated {false};
+    uintptr_t RacedHostCode {0};
+  };
   [[nodiscard]]
-  CompileCodeResult CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst = 0);
+  CompileCodeResult CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst = 0,
+                                UnlockedCompileState* Unlocked = nullptr);
   uintptr_t CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst = 0);
   uintptr_t CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
 

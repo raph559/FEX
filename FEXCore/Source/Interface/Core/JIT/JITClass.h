@@ -52,7 +52,8 @@ public:
 
   [[nodiscard]]
   CPUBackend::CompiledCode CompileCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
-                                       FEXCore::Core::DebugData* DebugData, bool CheckTF) override;
+                                       FEXCore::Core::DebugData* DebugData, bool CheckTF,
+                                       BeforeCommitFn BeforeCommit = nullptr, void* BeforeCommitCtx = nullptr) override;
 
   void ClearCache() override;
 

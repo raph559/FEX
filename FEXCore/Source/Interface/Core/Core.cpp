@@ -461,12 +461,16 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
       CodeMapWriter->ResetAfterFork();
     }
 
+    ForceTSOMutex.StealAndDropActiveLocks();
     CodeInvalidationMutex.StealAndDropActiveLocks();
+    ForkCompileMutex.StealAndDropActiveLocks();
     if (Config.StrictInProcessSplitLocks) {
       StrictSplitLockMutex = 0;
     }
   } else {
+    ForceTSOMutex.unlock();
     CodeInvalidationMutex.unlock();
+    ForkCompileMutex.unlock();
     if (Config.StrictInProcessSplitLocks) {
       FEXCore::Utils::SpinWaitLock::unlock(&StrictSplitLockMutex);
     }
@@ -474,7 +478,9 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
 }
 
 void ContextImpl::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
+  ForkCompileMutex.lock();
   CodeInvalidationMutex.lock();
+  ForceTSOMutex.lock();
   Allocator::LockBeforeFork(Thread);
   if (Config.StrictInProcessSplitLocks) {
     FEXCore::Utils::SpinWaitLock::lock(&StrictSplitLockMutex);
@@ -572,6 +578,12 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
     }
 #endif
 
+    std::optional<std::shared_lock<FEXCore::Utils::WritePriorityMutex::Mutex>> ForceTSOLk;
+    const bool UseForceTSO = HasForceTSOInfo.load(std::memory_order_acquire);
+    if (UseForceTSO) {
+      ForceTSOLk.emplace(ForceTSOMutex);
+    }
+
     for (size_t j = 0; j < CodeBlocks->size(); ++j) {
       const FEXCore::Frontend::Decoder::DecodedBlocks& Block = CodeBlocks->at(j);
 
@@ -583,7 +595,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
       bool BlockInForceTSOValidRange = false;
       auto InstForceTSOIt = ForceTSOInstructions.end();
-      if (ForceTSOValidRanges.Contains({Block.Entry, Block.Entry + Block.Size})) {
+      if (UseForceTSO && ForceTSOValidRanges.Contains({Block.Entry, Block.Entry + Block.Size})) {
         if (auto It = ForceTSOInstructions.lower_bound(Block.Entry); It != ForceTSOInstructions.end() && *It < Block.Entry + Block.Size) {
           InstForceTSOIt = It;
           BlockInForceTSOValidRange = true;
@@ -786,7 +798,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
   };
 }
 
-ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst) {
+ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst,
+                                                        UnlockedCompileState* Unlocked) {
   if (SourcecodeResolver && Config.GDBSymbols()) {
     auto MappedSection = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
     if (MappedSection) {
@@ -803,9 +816,16 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   // while it patches compiled code and the real instruction a moment later). A decode is therefore kept only when every
   // page it read was protected before it was read: the entry page is protected (then marked as holding code, so a page
   // marked by another thread is always protected already) before decoding, and when the block turns out to read other
-  // pages that were not, those are protected too and the block is decoded again. A write after the protection faults and
-  // invalidates the block once it has been added (invalidation waits for CodeInvalidationMutex, held shared here).
+  // pages that were not, those are protected too and the block is decoded again.
+  //
+  // When Unlocked is provided, CodeInvalidationMutex is released across GenerateIR and ARM64 temporary codegen so SMC
+  // write faults on other threads do not stall waiting for every in-flight compile. Before decoding, the pages are
+  // write-protected and InvalidationEpoch is recorded under shared_lock; right before migrating the compiled block into
+  // the shared CodeBuffer, shared_lock is re-acquired and the block is committed only if no invalidation overlapped its
+  // CodePages since EpochBefore.
   const bool ProtectBeforeDecode = !CodeCache.IsGeneratingCache && Config.SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK;
+  const bool ReleaseInvalLock = Unlocked && Unlocked->InvalLock && ProtectBeforeDecode;
+  uint64_t EpochBefore = 0;
   fextl::vector<uint64_t> ProtectedPages;
   auto ProtectPage = [&](uint64_t Page) {
     if (!Thread->LookupCache->HasCodePage(Page)) {
@@ -818,6 +838,10 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   auto GenerateProtectedIR = [&]() {
     if (ProtectBeforeDecode) {
       ProtectPage(GuestRIP & FEXCore::Utils::FEX_PAGE_MASK);
+      if (ReleaseInvalLock) {
+        EpochBefore = InvalidationEpoch.load(std::memory_order_acquire);
+        Unlocked->InvalLock->unlock();
+      }
     }
     for (int Attempt = 0;; ++Attempt) {
       auto Result = GenerateIR(Thread, GuestRIP, Config.GDBSymbols(), MaxInst);
@@ -825,17 +849,36 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
         return Result;
       }
 
-      bool ReadUnprotected = false;
+      fextl::vector<uint64_t> MissingPages;
       auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
       for (auto CodePage : BlockInfo->CodePages) {
         if (std::find(ProtectedPages.begin(), ProtectedPages.end(), CodePage) == ProtectedPages.end()) {
-          ProtectPage(CodePage);
-          ReadUnprotected = true;
+          MissingPages.push_back(CodePage);
         }
       }
-      // Each new decode adds a protected page; one that still wanders after many is kept as upstream would.
-      if (!ReadUnprotected || Attempt == 63) {
+      if (MissingPages.empty()) {
         return Result;
+      }
+      if (Attempt == 63) {
+        if (ReleaseInvalLock) {
+          Unlocked->InvalLock->lock();
+          Unlocked->Invalidated = true;
+          Thread->OpDispatcher->DelayedDisownBuffer();
+          return GenerateIRResult {{}, 0, 0, 0, 0, false};
+        }
+        return Result;
+      }
+
+      if (ReleaseInvalLock) {
+        Unlocked->InvalLock->lock();
+      }
+      for (auto CodePage : MissingPages) {
+        ProtectPage(CodePage);
+      }
+      if (ReleaseInvalLock) {
+        // EpochBefore stays where the entry page was protected: a write to a page read so far (which also lifts its
+        // protection) while the lock was released must still fail the commit.
+        Unlocked->InvalLock->unlock();
       }
 
       // Decode again from the now protected pages.
@@ -846,15 +889,16 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   auto [IRView, TotalInstructions, TotalInstructionsLength, StartAddr, Length, NeedsAddGuestCodeRanges] = GenerateProtectedIR();
   if (!IRView) {
     // OpDispatcher IR already released in this case.
+    if (ReleaseInvalLock && !Unlocked->InvalLock->owns_lock()) {
+      Unlocked->InvalLock->lock();
+    }
     return {{}, nullptr, 0, 0, false};
   }
 
   // Attempt to get the CPU backend to compile this code
   // Re-check if another thread raced us in compiling this block.
-  // We could lock CodeBufferWriteMutex earlier to prevent this from happening,
-  // but this would increase lock contention. Redundant frontend runs aren't
-  // as expensive and are easily reverted.
-  if (MaxInst != 1) {
+  // When CodeInvalidationMutex is released, defer this check to BeforeCommit under shared_lock.
+  if (!ReleaseInvalLock && MaxInst != 1) {
     if (auto Block = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
       // Raced to compile, release the OpDispatcher IR.
       Thread->OpDispatcher->DelayedDisownBuffer();
@@ -871,7 +915,40 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   // If the trap flag is set we generate single instruction blocks that each check to generate a single step exception.
   bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
 
-  auto CompiledCode = Thread->CPUBackend->CompileCode(GuestRIP, Length, TotalInstructions == 1, &*IRView, DebugData.get(), TFSet);
+  struct CommitCtx {
+    ContextImpl* CTX;
+    FEXCore::Core::InternalThreadState* Thread;
+    uint64_t GuestRIP;
+    uint64_t MaxInst;
+    uint64_t EpochBefore;
+    bool NeedsAddGuestCodeRanges;
+    UnlockedCompileState* Unlocked;
+  } Ctx {this, Thread, GuestRIP, MaxInst, EpochBefore, NeedsAddGuestCodeRanges, Unlocked};
+
+  CPU::CPUBackend::BeforeCommitFn BeforeCommit = nullptr;
+  if (ReleaseInvalLock) {
+    BeforeCommit = [](void* Raw) -> bool {
+      auto* C = static_cast<CommitCtx*>(Raw);
+      C->Unlocked->InvalLock->lock();
+      if (C->NeedsAddGuestCodeRanges) {
+        auto BlockInfo = C->Thread->FrontendDecoder->GetDecodedBlockInfo();
+        if (C->CTX->HasOverlappingInvalidation(C->EpochBefore, BlockInfo->CodePages)) {
+          C->Unlocked->Invalidated = true;
+          return false;
+        }
+      }
+      if (C->MaxInst != 1) {
+        if (auto Block = C->Thread->LookupCache->FindBlock(C->Thread, C->GuestRIP)) {
+          C->Unlocked->RacedHostCode = Block;
+          return false;
+        }
+      }
+      return true;
+    };
+  }
+
+  auto CompiledCode = Thread->CPUBackend->CompileCode(GuestRIP, Length, TotalInstructions == 1, &*IRView, DebugData.get(), TFSet,
+                                                      BeforeCommit, ReleaseInvalLock ? &Ctx : nullptr);
 
   // Release the IR
   Thread->OpDispatcher->DelayedDisownBuffer();
@@ -923,48 +1000,69 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
 
   static_cast<ContextImpl*>(Thread->CTX)->SyscallHandler->PreCompile();
 
-  // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets compiled
-  auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
+  // Keep signals deferred and prevent fork() mid-compile even while CodeInvalidationMutex is released.
+  auto fork_lk = GuardSignalDeferringSection<std::shared_lock>(ForkCompileMutex, Thread);
+  std::shared_lock<FEXCore::Utils::WritePriorityMutex::Mutex> lk(CodeInvalidationMutex);
 
-  // Is the code in the cache?
-  // The backends only check L1 and L2, not L3
-  if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
-    return HostCode;
-  }
+  const bool AllowUnlocked = !CodeCache.IsGeneratingCache && MaxInst != 1 && Config.SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK;
+  CompileCodeResult Compiled {};
+  for (int CompileAttempt = 0;; ++CompileAttempt) {
+    // Is the code in the cache?
+    // The backends only check L1 and L2, not L3
+    if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
+      return HostCode;
+    }
 
-  // Dropped after a write to its page but compiled from the same bytes as are there now: used again. Its pages are
-  // write-protected again first, so a write from here on faults (and waits for CodeInvalidationMutex, held shared).
-  if (MaxInst != 1 && Config.SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK) {
-    if (auto Retired = Thread->LookupCache->TakeRetired(GuestRIP)) {
-      const fextl::set<uint64_t> Entry {GuestRIP};
-      for (auto CodePage : Retired->CodePages) {
-        if (Thread->LookupCache->AddBlockExecutableRange(Thread, Entry, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
-          SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+    // Dropped after a write to its page but compiled from the same bytes as are there now: used again. Its pages are
+    // write-protected again first, so a write from here on faults (and waits for CodeInvalidationMutex, held shared).
+    if (MaxInst != 1 && Config.SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK) {
+      if (auto Retired = Thread->LookupCache->TakeRetired(GuestRIP)) {
+        const fextl::set<uint64_t> Entry {GuestRIP};
+        for (auto CodePage : Retired->CodePages) {
+          if (Thread->LookupCache->AddBlockExecutableRange(Thread, Entry, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
+            SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+          }
+        }
+        if (HashBlockSource(Retired->Source->Ranges) == Retired->Source->Hash) {
+          Thread->LookupCache->AddBlockMapping(Thread, GuestRIP, Retired->CodePages, reinterpret_cast<void*>(Retired->HostCode),
+                                               Retired->Source);
+          JITMemory::Stats.Reused.fetch_add(1, std::memory_order_relaxed);
+          return Retired->HostCode;
         }
       }
-      if (HashBlockSource(Retired->Source->Ranges) == Retired->Source->Hash) {
-        Thread->LookupCache->AddBlockMapping(Thread, GuestRIP, Retired->CodePages, reinterpret_cast<void*>(Retired->HostCode),
-                                             Retired->Source);
-        JITMemory::Stats.Reused.fetch_add(1, std::memory_order_relaxed);
-        return Retired->HostCode;
-      }
     }
+
+    // Accumulate a JIT count now, as even if another thread raced us, it should count as a compile.
+    FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITCount, 1);
+
+    UnlockedCompileState Unlocked {.InvalLock = &lk};
+    const bool UseUnlocked = AllowUnlocked && CompileAttempt < 3;
+    timespec CompileStart {}, CompileEnd {};
+    clock_gettime(CLOCK_MONOTONIC, &CompileStart);
+    Compiled = CompileCode(Thread, GuestRIP, MaxInst, UseUnlocked ? &Unlocked : nullptr);
+    clock_gettime(CLOCK_MONOTONIC, &CompileEnd);
+    JITMemory::Stats.CompileNs.fetch_add((CompileEnd.tv_sec - CompileStart.tv_sec) * 1000000000ull + CompileEnd.tv_nsec -
+                                           CompileStart.tv_nsec,
+                                         std::memory_order_relaxed);
+    if (UseUnlocked && !lk.owns_lock()) {
+      // Every way out of an unlocked compile takes the lock back; a path that did not can't be trusted to commit.
+      lk.lock();
+      continue;
+    }
+    if (Unlocked.RacedHostCode) {
+      return Unlocked.RacedHostCode;
+    }
+    if (Unlocked.Invalidated) {
+      continue;
+    }
+    break;
   }
 
-  // Accumulate a JIT count now, as even if another thread raced us, it should count as a compile.
-  FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITCount, 1);
-
-  timespec CompileStart {}, CompileEnd {};
-  clock_gettime(CLOCK_MONOTONIC, &CompileStart);
-  auto [CompiledCode, DebugData, StartAddr, Length, NeedsAddGuestCodeRanges] = CompileCode(Thread, GuestRIP, MaxInst);
-  clock_gettime(CLOCK_MONOTONIC, &CompileEnd);
+  auto& [CompiledCode, DebugData, StartAddr, Length, NeedsAddGuestCodeRanges] = Compiled;
   if (DebugData) {
     JITMemory::Stats.Compiled.fetch_add(1, std::memory_order_relaxed);
     JITMemory::Stats.CodeBytes.fetch_add(CompiledCode.Size, std::memory_order_relaxed);
   }
-  JITMemory::Stats.CompileNs.fetch_add((CompileEnd.tv_sec - CompileStart.tv_sec) * 1000000000ull + CompileEnd.tv_nsec -
-                                         CompileStart.tv_nsec,
-                                       std::memory_order_relaxed);
   auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
   if (CodePtr == nullptr) {
     return 0;
@@ -1086,6 +1184,7 @@ void ContextImpl::RetireCodeBuffersCodeRange(uint64_t Start, uint64_t Length) {
   FEXCORE_PROFILE_SCOPED("RetireCodeBuffersCodeRange");
 
   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+  RecordInvalidation(Start, Length);
   std::scoped_lock lk {CodeBufferListLock};
   auto it = CodeBufferList.begin();
   while (it != CodeBufferList.end()) {
@@ -1102,6 +1201,7 @@ void ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length
   FEXCORE_PROFILE_SCOPED("InvalidateCodeBuffersCodeRange");
 
   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+  RecordInvalidation(Start, Length);
   std::scoped_lock lk {CodeBufferListLock};
   auto it = CodeBufferList.begin();
   while (it != CodeBufferList.end()) {
@@ -1264,15 +1364,18 @@ void ContextImpl::AddThunkTrampolineIRHandler(uintptr_t Entrypoint, uintptr_t Gu
 
 void ContextImpl::AddForceTSOInformation(const IntervalList<uint64_t>& ValidRanges, fextl::set<uint64_t>&& Instructions) {
   LogMan::Throw::AFmt(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+  std::unique_lock lk(ForceTSOMutex);
   ForceTSOValidRanges.Insert(ValidRanges);
   ForceTSOInstructions.merge(std::move(Instructions));
+  HasForceTSOInfo.store(!ForceTSOValidRanges.Empty(), std::memory_order_release);
 }
 
 void ContextImpl::RemoveForceTSOInformation(uint64_t Address, uint64_t Size) {
   LogMan::Throw::AFmt(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
-
+  std::unique_lock lk(ForceTSOMutex);
   ForceTSOValidRanges.Remove({Address, Address + Size});
   ForceTSOInstructions.erase(ForceTSOInstructions.lower_bound(Address), ForceTSOInstructions.upper_bound(Address + Size));
+  HasForceTSOInfo.store(!ForceTSOValidRanges.Empty(), std::memory_order_release);
 }
 
 void ContextImpl::MarkMonoBackpatcherBlock(uint64_t BlockEntry) {

@@ -842,7 +842,8 @@ void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool C
 }
 
 CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
-                                                   FEXCore::Core::DebugData* DebugData, bool CheckTF) {
+                                                   FEXCore::Core::DebugData* DebugData, bool CheckTF,
+                                                   BeforeCommitFn BeforeCommit, void* BeforeCommitCtx) {
   FEXCORE_PROFILE_SCOPED("Arm64::CompileCode");
 
   const auto PrevNumAllocations = Relocations.size();
@@ -1095,6 +1096,13 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
     SetCursorOffset(JITBlockTailLocation - CodeData.BlockBegin + offsetof(JITCodeTail, RIP));
     PlaceNamedSymbolLiteral(InsertGuestRIPLiteral(JITBlockTail.RIP));
     SetCursorOffset(PrevCur);
+  }
+
+  if (BeforeCommit && !BeforeCommit(BeforeCommitCtx)) {
+    Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default());
+    TempAllocator.DelayedDisownBuffer();
+    this->IR = nullptr;
+    return {};
   }
 
   // Migrate the compile output from temporary storage to the actual CodeBuffer.
