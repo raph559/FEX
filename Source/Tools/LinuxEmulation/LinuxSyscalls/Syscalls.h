@@ -154,10 +154,19 @@ public:
       SyscallPtrArg6 Ptr6;
     };
     uint8_t NumArgs;
+    uint8_t PtrArgMask {};
 #ifdef DEBUG_STRACE
     fextl::string StraceFmt;
 #endif
   };
+
+  template<typename... Args>
+  static constexpr uint8_t ComputePtrArgMask() {
+    uint8_t Mask = 0;
+    uint8_t Bit = 1;
+    ((Mask |= (std::is_pointer_v<std::decay_t<Args>> ? Bit : 0), Bit <<= 1), ...);
+    return Mask;
+  }
 
   const SyscallFunctionDefinition* GetDefinition(uint64_t Syscall) {
     return &Definitions.at(Syscall);
@@ -167,14 +176,14 @@ public:
 #ifdef DEBUG_STRACE
                                   const fextl::string& TraceFormatString,
 #endif
-                                  void* SyscallHandler, int ArgumentCount) {
+                                  void* SyscallHandler, int ArgumentCount, uint8_t PtrArgMask = 0) {
   }
 
   virtual void RegisterSyscall_64(int SyscallNumber,
 #ifdef DEBUG_STRACE
                                   const fextl::string& TraceFormatString,
 #endif
-                                  void* SyscallHandler, int ArgumentCount) {
+                                  void* SyscallHandler, int ArgumentCount, uint8_t PtrArgMask = 0) {
   }
 
   uint64_t HandleBRK(FEXCore::Core::CpuStateFrame* Frame, void* Addr);

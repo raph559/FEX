@@ -8,6 +8,7 @@ $end_info$
 #include "ArchHelpers/UContext.h"
 #include "LinuxSyscalls/SignalDelegator.h"
 #include "LinuxSyscalls/Syscalls.h"
+#include <FEXCore/Utils/JITMemory.h>
 #include "LinuxSyscalls/x32/Syscalls.h"
 #include "LinuxSyscalls/x32/Thread.h"
 #include "LinuxSyscalls/x32/Types.h"
@@ -212,10 +213,11 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
       struct timespec tp64 {};
       int cmd = futex_op & FUTEX_CMD_MASK;
       if (timeout && (cmd == FUTEX_WAIT || cmd == FUTEX_LOCK_PI || cmd == FUTEX_WAIT_BITSET || cmd == FUTEX_WAIT_REQUEUE_PI)) {
-        FaultSafeUserMemAccess::VerifyIsReadable(timeout, sizeof(*timeout));
+        const timespec32* host_timeout = FEXCore::JITMemory::LowToHostPtr(timeout);
+        FaultSafeUserMemAccess::VerifyIsReadable(host_timeout, sizeof(*host_timeout));
         // timeout argument is only handled as timespec in these cases
         // Otherwise just an integer
-        tp64 = *timeout;
+        tp64 = *host_timeout;
         timeout_ptr = &tp64;
       }
 
@@ -260,7 +262,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
 
     if (argv) {
       for (int i = 0; argv[i]; i++) {
-        Args.push_back(reinterpret_cast<const char*>(static_cast<uintptr_t>(argv[i])));
+        Args.push_back(FEXCore::JITMemory::LowToHostPtr<const char>(static_cast<uint64_t>(argv[i])));
       }
 
       Args.push_back(nullptr);
@@ -268,7 +270,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
 
     if (envp) {
       for (int i = 0; envp[i]; i++) {
-        Envp.push_back(reinterpret_cast<const char*>(static_cast<uintptr_t>(envp[i])));
+        Envp.push_back(FEXCore::JITMemory::LowToHostPtr<const char>(static_cast<uint64_t>(envp[i])));
       }
       Envp.push_back(nullptr);
     }
@@ -288,7 +290,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
 
       if (argv) {
         for (int i = 0; argv[i]; i++) {
-          Args.push_back(reinterpret_cast<const char*>(static_cast<uintptr_t>(argv[i])));
+          Args.push_back(FEXCore::JITMemory::LowToHostPtr<const char>(static_cast<uint64_t>(argv[i])));
         }
 
         Args.push_back(nullptr);
@@ -296,7 +298,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
 
       if (envp) {
         for (int i = 0; envp[i]; i++) {
-          Envp.push_back(reinterpret_cast<const char*>(static_cast<uintptr_t>(envp[i])));
+          Envp.push_back(FEXCore::JITMemory::LowToHostPtr<const char>(static_cast<uint64_t>(envp[i])));
         }
         Envp.push_back(nullptr);
       }

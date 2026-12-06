@@ -11,6 +11,7 @@ $end_info$
 #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
 #include "Interface/Core/CPUID.h"
 #include "Interface/Core/JIT/JITClass.h"
+#include <FEXCore/Utils/JITMemory.h>
 #include "Interface/IR/RegisterAllocationData.h"
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/MathUtils.h>
@@ -584,8 +585,99 @@ DEF_OP(ContextClear) {
   }
 }
 
+void Arm64JITCore::TranslateGuestAddressInPlace(ARMEmitter::Register Reg, ARMEmitter::Register Scratch) {
+  const uint64_t LowBase = FEXCore::JITMemory::LowBase();
+  if (!LowBase) {
+    return;
+  }
+  const uint32_t Hi16 = static_cast<uint32_t>((LowBase >> 32) & 0xFFFFU);
+  if (!CTX->Config.Is64BitMode) {
+    mov(ARMEmitter::Size::i32Bit, Reg, Reg);
+    movk(ARMEmitter::Size::i64Bit, Reg, Hi16, 32);
+    return;
+  }
+  ARMEmitter::ForwardLabel HighAddr {};
+  lsr(ARMEmitter::Size::i64Bit, Scratch, Reg, 32);
+  (void)cbnz(ARMEmitter::Size::i64Bit, Scratch, &HighAddr);
+  movk(ARMEmitter::Size::i64Bit, Reg, Hi16, 32);
+  (void)Bind(&HighAddr);
+}
+
+ARMEmitter::Register Arm64JITCore::TranslateGuestAddress(ARMEmitter::Register Addr, ARMEmitter::Register Out,
+                                                         ARMEmitter::Register Scratch) {
+  if (!FEXCore::JITMemory::LowBase()) {
+    return Addr;
+  }
+  if (Out != Addr) {
+    mov(ARMEmitter::Size::i64Bit, Out, Addr);
+  }
+  TranslateGuestAddressInPlace(Out, Scratch);
+  return Out;
+}
+
+ARMEmitter::Register Arm64JITCore::TranslateGuestAddressImm(ARMEmitter::Register Base, int64_t Imm, ARMEmitter::Register Out,
+                                                            ARMEmitter::Register Scratch) {
+  if (!FEXCore::JITMemory::LowBase()) {
+    return Base;
+  }
+  if (Imm == 0) {
+    if (Out != Base) {
+      mov(ARMEmitter::Size::i64Bit, Out, Base);
+    }
+  } else if (Imm > 0 && Imm < 4096) {
+    add(ARMEmitter::Size::i64Bit, Out, Base, static_cast<uint32_t>(Imm));
+  } else if (Imm < 0 && -Imm < 4096) {
+    sub(ARMEmitter::Size::i64Bit, Out, Base, static_cast<uint32_t>(-Imm));
+  } else {
+    LoadConstant(ARMEmitter::Size::i64Bit, Scratch, static_cast<uint64_t>(Imm));
+    add(ARMEmitter::Size::i64Bit, Out, Base, Scratch);
+  }
+  TranslateGuestAddressInPlace(Out, Scratch);
+  return Out;
+}
+
 ARMEmitter::ExtendedMemOperand Arm64JITCore::GenerateMemOperand(
   IR::OpSize AccessSize, ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset, IR::MemOffsetType OffsetType, uint8_t OffsetScale) {
+  if (FEXCore::JITMemory::LowBase()) {
+    if (Offset.IsInvalid()) {
+      mov(ARMEmitter::Size::i64Bit, TMP1, Base);
+    } else {
+      if (OffsetScale != 1 && OffsetScale != IR::OpSizeToSize(AccessSize)) {
+        LOGMAN_MSG_A_FMT("Unhandled GenerateMemOperand OffsetScale: {}", OffsetScale);
+      }
+      uint64_t Const;
+      if (IsInlineConstant(Offset, &Const)) {
+        const int64_t SConst = static_cast<int64_t>(Const);
+        if (SConst == 0) {
+          mov(ARMEmitter::Size::i64Bit, TMP1, Base);
+        } else if (SConst > 0 && SConst < 4096) {
+          add(ARMEmitter::Size::i64Bit, TMP1, Base, static_cast<uint32_t>(SConst));
+        } else if (SConst < 0 && -SConst < 4096) {
+          sub(ARMEmitter::Size::i64Bit, TMP1, Base, static_cast<uint32_t>(-SConst));
+        } else {
+          LoadConstant(ARMEmitter::Size::i64Bit, TMP2, Const);
+          add(ARMEmitter::Size::i64Bit, TMP1, Base, TMP2);
+        }
+      } else {
+        auto RegOffset = GetReg(Offset);
+        switch (OffsetType) {
+        case IR::MemOffsetType::SXTX:
+          add(ARMEmitter::Size::i64Bit, TMP1, Base, RegOffset, ARMEmitter::ExtendedType::SXTX, FEXCore::ilog2(OffsetScale));
+          break;
+        case IR::MemOffsetType::UXTW:
+          add(ARMEmitter::Size::i64Bit, TMP1, Base, RegOffset, ARMEmitter::ExtendedType::UXTW, FEXCore::ilog2(OffsetScale));
+          break;
+        case IR::MemOffsetType::SXTW:
+          add(ARMEmitter::Size::i64Bit, TMP1, Base, RegOffset, ARMEmitter::ExtendedType::SXTW, FEXCore::ilog2(OffsetScale));
+          break;
+        default: LOGMAN_MSG_A_FMT("Unhandled GenerateMemOperand OffsetType: {}", OffsetType); break;
+        }
+      }
+    }
+    TranslateGuestAddressInPlace(TMP1, TMP2);
+    return ARMEmitter::ExtendedMemOperand(TMP1, ARMEmitter::IndexType::OFFSET, 0);
+  }
+
   if (Offset.IsInvalid()) {
     return ARMEmitter::ExtendedMemOperand(Base.X(), ARMEmitter::IndexType::OFFSET, 0);
   } else {
@@ -740,15 +832,17 @@ DEF_OP(LoadMem) {
 
 DEF_OP(LoadMemPair) {
   const auto Op = IROp->C<IR::IROp_LoadMemPair>();
-  const auto Addr = GetReg(Op->Addr);
+  const bool HasLow = FEXCore::JITMemory::LowBase() != 0;
+  const auto Addr = HasLow ? TranslateGuestAddressImm(GetReg(Op->Addr), static_cast<int32_t>(Op->Offset), TMP1, TMP2) : GetReg(Op->Addr);
+  const auto EffectiveOffset = HasLow ? 0 : Op->Offset;
 
   if (Op->Class == IR::RegClass::GPR) {
     const auto Dst1 = GetReg(Op->OutValue1);
     const auto Dst2 = GetReg(Op->OutValue2);
 
     switch (IROp->Size) {
-    case IR::OpSize::i32Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.W(), Dst2.W(), Addr, Op->Offset); break;
-    case IR::OpSize::i64Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.X(), Dst2.X(), Addr, Op->Offset); break;
+    case IR::OpSize::i32Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.W(), Dst2.W(), Addr, EffectiveOffset); break;
+    case IR::OpSize::i64Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.X(), Dst2.X(), Addr, EffectiveOffset); break;
     default: LOGMAN_MSG_A_FMT("Unhandled LoadMemPair size: {}", IROp->Size); break;
     }
   } else {
@@ -756,9 +850,9 @@ DEF_OP(LoadMemPair) {
     const auto Dst2 = GetVReg(Op->OutValue2);
 
     switch (IROp->Size) {
-    case IR::OpSize::i32Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.S(), Dst2.S(), Addr, Op->Offset); break;
-    case IR::OpSize::i64Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.D(), Dst2.D(), Addr, Op->Offset); break;
-    case IR::OpSize::i128Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.Q(), Dst2.Q(), Addr, Op->Offset); break;
+    case IR::OpSize::i32Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.S(), Dst2.S(), Addr, EffectiveOffset); break;
+    case IR::OpSize::i64Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.D(), Dst2.D(), Addr, EffectiveOffset); break;
+    case IR::OpSize::i128Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.Q(), Dst2.Q(), Addr, EffectiveOffset); break;
     default: LOGMAN_MSG_A_FMT("Unhandled LoadMemPair size: {}", IROp->Size); break;
     }
   }
@@ -783,16 +877,19 @@ DEF_OP(LoadMemTSO) {
       bool IsInline = IsInlineConstant(Op->Offset, &Offset);
       LOGMAN_THROW_A_FMT(IsInline, "expected immediate");
     }
+    const bool HasLow = FEXCore::JITMemory::LowBase() != 0;
+    const auto BaseReg = HasLow ? TranslateGuestAddressImm(MemReg, static_cast<int64_t>(Offset), TMP1, TMP2) : MemReg;
+    const uint64_t EffOffset = HasLow ? 0 : Offset;
 
     if (OpSize == IR::OpSize::i8Bit) {
       // 8bit load is always aligned to natural alignment
       const auto Dst = GetReg(Node);
-      ldapurb(Dst, MemReg, Offset);
+      ldapurb(Dst, BaseReg, EffOffset);
     } else {
       switch (OpSize) {
-      case IR::OpSize::i16Bit: ldapurh(Dst, MemReg, Offset); break;
-      case IR::OpSize::i32Bit: ldapur(Dst.W(), MemReg, Offset); break;
-      case IR::OpSize::i64Bit: ldapur(Dst.X(), MemReg, Offset); break;
+      case IR::OpSize::i16Bit: ldapurh(Dst, BaseReg, EffOffset); break;
+      case IR::OpSize::i32Bit: ldapur(Dst.W(), BaseReg, EffOffset); break;
+      case IR::OpSize::i64Bit: ldapur(Dst.X(), BaseReg, EffOffset); break;
       default: LOGMAN_MSG_A_FMT("Unhandled LoadMemTSO size: {}", OpSize); break;
       }
       // Half-barrier once back-patched.
@@ -800,14 +897,15 @@ DEF_OP(LoadMemTSO) {
     }
   } else if (CTX->HostFeatures.SupportsRCPC && Op->Class == IR::RegClass::GPR) {
     const auto Dst = GetReg(Node);
+    const auto BaseReg = TranslateGuestAddress(MemReg, TMP1, TMP2);
     if (OpSize == IR::OpSize::i8Bit) {
       // 8bit load is always aligned to natural alignment
-      ldaprb(Dst.W(), MemReg);
+      ldaprb(Dst.W(), BaseReg);
     } else {
       switch (OpSize) {
-      case IR::OpSize::i16Bit: ldaprh(Dst.W(), MemReg); break;
-      case IR::OpSize::i32Bit: ldapr(Dst.W(), MemReg); break;
-      case IR::OpSize::i64Bit: ldapr(Dst.X(), MemReg); break;
+      case IR::OpSize::i16Bit: ldaprh(Dst.W(), BaseReg); break;
+      case IR::OpSize::i32Bit: ldapr(Dst.W(), BaseReg); break;
+      case IR::OpSize::i64Bit: ldapr(Dst.X(), BaseReg); break;
       default: LOGMAN_MSG_A_FMT("Unhandled LoadMemTSO size: {}", OpSize); break;
       }
       // Half-barrier once back-patched.
@@ -815,14 +913,15 @@ DEF_OP(LoadMemTSO) {
     }
   } else if (Op->Class == IR::RegClass::GPR) {
     const auto Dst = GetReg(Node);
+    const auto BaseReg = TranslateGuestAddress(MemReg, TMP1, TMP2);
     if (OpSize == IR::OpSize::i8Bit) {
       // 8bit load is always aligned to natural alignment
-      ldarb(Dst, MemReg);
+      ldarb(Dst, BaseReg);
     } else {
       switch (OpSize) {
-      case IR::OpSize::i16Bit: ldarh(Dst, MemReg); break;
-      case IR::OpSize::i32Bit: ldar(Dst.W(), MemReg); break;
-      case IR::OpSize::i64Bit: ldar(Dst.X(), MemReg); break;
+      case IR::OpSize::i16Bit: ldarh(Dst, BaseReg); break;
+      case IR::OpSize::i32Bit: ldar(Dst.W(), BaseReg); break;
+      case IR::OpSize::i64Bit: ldar(Dst.X(), BaseReg); break;
       default: LOGMAN_MSG_A_FMT("Unhandled LoadMemTSO size: {}", OpSize); break;
       }
       // Half-barrier once back-patched.
@@ -922,6 +1021,7 @@ DEF_OP(VLoadVectorMasked) {
     } else {
       LOGMAN_MSG_A_FMT("Complex addressing requested and not supported!");
     }
+    TempMemReg = TranslateGuestAddress(TempMemReg, TMP2, TMP3);
 
     const uint64_t ElementSizeInBits = IR::OpSizeAsBits(IROp->ElementSize);
     for (size_t i = 0; i < NumElements; ++i) {
@@ -1023,6 +1123,7 @@ DEF_OP(VStoreVectorMasked) {
     } else {
       LOGMAN_MSG_A_FMT("Complex addressing requested and not supported!");
     }
+    TempMemReg = TranslateGuestAddress(TempMemReg, TMP2, TMP3);
 
     const uint64_t ElementSizeInBits = IR::OpSizeAsBits(IROp->ElementSize);
     for (size_t i = 0; i < NumElements; ++i) {
@@ -1149,6 +1250,7 @@ void Arm64JITCore::Emulate128BitGather(IR::OpSize Size, IR::OpSize ElementSize, 
     }
 
     // Now that the address is calculated. Do the load.
+    TranslateGuestAddressInPlace(TempMemReg, TMP3);
     switch (ElementSize) {
     case IR::OpSize::i8Bit: ld1<ARMEmitter::SubRegSize::i8Bit>(ResultReg.Q(), i, TempMemReg); break;
     case IR::OpSize::i16Bit: ld1<ARMEmitter::SubRegSize::i16Bit>(ResultReg.Q(), i, TempMemReg); break;
@@ -1355,7 +1457,7 @@ DEF_OP(VLoadVectorElement) {
 
   const auto Dst = GetVReg(Node);
   const auto DstSrc = GetVReg(Op->DstSrc);
-  const auto MemReg = GetReg(Op->Addr);
+  const auto MemReg = TranslateGuestAddress(GetReg(Op->Addr), TMP1, TMP2);
 
   LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i8Bit || ElementSize == IR::OpSize::i16Bit || ElementSize == IR::OpSize::i32Bit ||
                        ElementSize == IR::OpSize::i64Bit || ElementSize == IR::OpSize::i128Bit,
@@ -1392,7 +1494,7 @@ DEF_OP(VStoreVectorElement) {
   const auto ElementSize = IROp->ElementSize;
 
   const auto Value = GetVReg(Op->Value);
-  const auto MemReg = GetReg(Op->Addr);
+  const auto MemReg = TranslateGuestAddress(GetReg(Op->Addr), TMP1, TMP2);
 
   LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i8Bit || ElementSize == IR::OpSize::i16Bit || ElementSize == IR::OpSize::i32Bit ||
                        ElementSize == IR::OpSize::i64Bit || ElementSize == IR::OpSize::i128Bit,
@@ -1427,7 +1529,7 @@ DEF_OP(VBroadcastFromMem) {
   const auto ElementSize = IROp->ElementSize;
 
   const auto Dst = GetVReg(Node);
-  const auto MemReg = GetReg(Op->Address);
+  const auto MemReg = TranslateGuestAddress(GetReg(Op->Address), TMP1, TMP2);
 
   LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i8Bit || ElementSize == IR::OpSize::i16Bit || ElementSize == IR::OpSize::i32Bit ||
                        ElementSize == IR::OpSize::i64Bit || ElementSize == IR::OpSize::i128Bit,
@@ -1471,6 +1573,21 @@ DEF_OP(Push) {
   auto Src = GetReg(Op->Value);
   const auto AddrSrc = GetReg(Op->Addr);
   const auto Dst = GetReg(Node);
+
+  if (FEXCore::JITMemory::LowBase()) {
+    const auto SpSize = IROp->Size == IR::OpSize::i64Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
+    sub(SpSize, TMP2, AddrSrc, ValueSize);
+    const auto HostAddr = TranslateGuestAddress(TMP2, TMP3, TMP1);
+    switch (ValueSize) {
+    case 1: strb(Src.W(), HostAddr, 0); break;
+    case 2: strh(Src.W(), HostAddr, 0); break;
+    case 4: str(Src.W(), HostAddr, 0); break;
+    case 8: str(Src.X(), HostAddr, 0); break;
+    default: LOGMAN_MSG_A_FMT("Unhandled {} size: {}", __func__, ValueSize); break;
+    }
+    mov(SpSize, Dst, TMP2);
+    return;
+  }
 
   bool NeedsMoveAfterwards = false;
   if (Dst != AddrSrc) {
@@ -1557,6 +1674,19 @@ DEF_OP(PushTwo) {
   auto Src2 = GetReg(Op->Value2);
   const auto Dst = GetReg(Op->Addr);
 
+  if (FEXCore::JITMemory::LowBase()) {
+    const auto SpSize = CTX->Config.Is64BitMode ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
+    sub(SpSize, TMP2, Dst, 2 * ValueSize);
+    const auto HostAddr = TranslateGuestAddress(TMP2, TMP3, TMP1);
+    switch (ValueSize) {
+    case 4: stp<ARMEmitter::IndexType::OFFSET>(Src1.W(), Src2.W(), HostAddr, 0); break;
+    case 8: stp<ARMEmitter::IndexType::OFFSET>(Src1.X(), Src2.X(), HostAddr, 0); break;
+    default: LOGMAN_MSG_A_FMT("Unhandled {} size: {}", __func__, ValueSize); break;
+    }
+    mov(SpSize, Dst, TMP2);
+    return;
+  }
+
   switch (ValueSize) {
   case 4: {
     stp<ARMEmitter::IndexType::PRE>(Src1.W(), Src2.W(), Dst, -2 * ValueSize);
@@ -1580,6 +1710,19 @@ DEF_OP(Pop) {
   const auto Dst = GetReg(Op->OutValue);
 
   LOGMAN_THROW_A_FMT(Dst != Addr, "Invalid");
+
+  if (FEXCore::JITMemory::LowBase()) {
+    const auto HostAddr = TranslateGuestAddress(Addr, TMP2, TMP1);
+    switch (Size) {
+    case 1: ldrb(Dst.W(), HostAddr, 0); break;
+    case 2: ldrh(Dst.W(), HostAddr, 0); break;
+    case 4: ldr(Dst.W(), HostAddr, 0); break;
+    case 8: ldr(Dst.X(), HostAddr, 0); break;
+    default: LOGMAN_MSG_A_FMT("Unhandled {} size: {}", __func__, Op->Size); break;
+    }
+    add(CTX->Config.Is64BitMode ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit, Addr, Addr, Size);
+    return;
+  }
 
   switch (Size) {
   case 1: {
@@ -1619,6 +1762,17 @@ DEF_OP(PopTwo) {
 
   LOGMAN_THROW_A_FMT(Dst1 != Addr && Dst2 != Addr, "Invalid");
   LOGMAN_THROW_A_FMT(Dst1 != Dst2, "Invalid");
+
+  if (FEXCore::JITMemory::LowBase()) {
+    const auto HostAddr = TranslateGuestAddress(Addr, TMP2, TMP1);
+    switch (Size) {
+    case 4: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.W(), Dst2.W(), HostAddr, 0); break;
+    case 8: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.X(), Dst2.X(), HostAddr, 0); break;
+    default: LOGMAN_MSG_A_FMT("Unhandled {} size: {}", __func__, Op->Size); break;
+    }
+    add(CTX->Config.Is64BitMode ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit, Addr, Addr, 2 * Size);
+    return;
+  }
 
   switch (Size) {
   case 4: {
@@ -1752,14 +1906,16 @@ DEF_OP(LoadMemX87SVEOptPredicate) {
 DEF_OP(StoreMemPair) {
   const auto Op = IROp->C<IR::IROp_StoreMemPair>();
   const auto OpSize = IROp->Size;
-  const auto Addr = GetReg(Op->Addr);
+  const bool HasLow = FEXCore::JITMemory::LowBase() != 0;
+  const auto Addr = HasLow ? TranslateGuestAddressImm(GetReg(Op->Addr), static_cast<int32_t>(Op->Offset), TMP1, TMP2) : GetReg(Op->Addr);
+  const auto EffectiveOffset = HasLow ? 0 : Op->Offset;
 
   if (Op->Class == IR::RegClass::GPR) {
     const auto Src1 = GetZeroableReg(Op->Value1);
     const auto Src2 = GetZeroableReg(Op->Value2);
     switch (OpSize) {
-    case IR::OpSize::i32Bit: stp<ARMEmitter::IndexType::OFFSET>(Src1.W(), Src2.W(), Addr, Op->Offset); break;
-    case IR::OpSize::i64Bit: stp<ARMEmitter::IndexType::OFFSET>(Src1.X(), Src2.X(), Addr, Op->Offset); break;
+    case IR::OpSize::i32Bit: stp<ARMEmitter::IndexType::OFFSET>(Src1.W(), Src2.W(), Addr, EffectiveOffset); break;
+    case IR::OpSize::i64Bit: stp<ARMEmitter::IndexType::OFFSET>(Src1.X(), Src2.X(), Addr, EffectiveOffset); break;
     default: LOGMAN_MSG_A_FMT("Unhandled StoreMem size: {}", OpSize); break;
     }
   } else {
@@ -1767,9 +1923,9 @@ DEF_OP(StoreMemPair) {
     const auto Src2 = GetVReg(Op->Value2);
 
     switch (OpSize) {
-    case IR::OpSize::i32Bit: stp<ARMEmitter::IndexType::OFFSET>(Src1.S(), Src2.S(), Addr, Op->Offset); break;
-    case IR::OpSize::i64Bit: stp<ARMEmitter::IndexType::OFFSET>(Src1.D(), Src2.D(), Addr, Op->Offset); break;
-    case IR::OpSize::i128Bit: stp<ARMEmitter::IndexType::OFFSET>(Src1.Q(), Src2.Q(), Addr, Op->Offset); break;
+    case IR::OpSize::i32Bit: stp<ARMEmitter::IndexType::OFFSET>(Src1.S(), Src2.S(), Addr, EffectiveOffset); break;
+    case IR::OpSize::i64Bit: stp<ARMEmitter::IndexType::OFFSET>(Src1.D(), Src2.D(), Addr, EffectiveOffset); break;
+    case IR::OpSize::i128Bit: stp<ARMEmitter::IndexType::OFFSET>(Src1.Q(), Src2.Q(), Addr, EffectiveOffset); break;
     default: LOGMAN_MSG_A_FMT("Unhandled StoreMemPair size: {}", OpSize); break;
     }
   }
@@ -1794,33 +1950,37 @@ DEF_OP(StoreMemTSO) {
       bool IsInline = IsInlineConstant(Op->Offset, &Offset);
       LOGMAN_THROW_A_FMT(IsInline, "expected immediate");
     }
+    const bool HasLow = FEXCore::JITMemory::LowBase() != 0;
+    const auto BaseReg = HasLow ? TranslateGuestAddressImm(MemReg, static_cast<int64_t>(Offset), TMP1, TMP2) : MemReg;
+    const uint64_t EffOffset = HasLow ? 0 : Offset;
 
     if (OpSize == IR::OpSize::i8Bit) {
       // 8bit load is always aligned to natural alignment
-      stlurb(Src, MemReg, Offset);
+      stlurb(Src, BaseReg, EffOffset);
     } else {
       // Half-barrier once back-patched.
       nop();
       switch (OpSize) {
-      case IR::OpSize::i16Bit: stlurh(Src, MemReg, Offset); break;
-      case IR::OpSize::i32Bit: stlur(Src.W(), MemReg, Offset); break;
-      case IR::OpSize::i64Bit: stlur(Src.X(), MemReg, Offset); break;
+      case IR::OpSize::i16Bit: stlurh(Src, BaseReg, EffOffset); break;
+      case IR::OpSize::i32Bit: stlur(Src.W(), BaseReg, EffOffset); break;
+      case IR::OpSize::i64Bit: stlur(Src.X(), BaseReg, EffOffset); break;
       default: LOGMAN_MSG_A_FMT("Unhandled StoreMemTSO size: {}", OpSize); break;
       }
     }
   } else if (Op->Class == IR::RegClass::GPR) {
     const auto Src = GetZeroableReg(Op->Value);
+    const auto BaseReg = TranslateGuestAddress(MemReg, TMP1, TMP2);
 
     if (OpSize == IR::OpSize::i8Bit) {
       // 8bit load is always aligned to natural alignment
-      stlrb(Src, MemReg);
+      stlrb(Src, BaseReg);
     } else {
       // Half-barrier once back-patched.
       nop();
       switch (OpSize) {
-      case IR::OpSize::i16Bit: stlrh(Src, MemReg); break;
-      case IR::OpSize::i32Bit: stlr(Src.W(), MemReg); break;
-      case IR::OpSize::i64Bit: stlr(Src.X(), MemReg); break;
+      case IR::OpSize::i16Bit: stlrh(Src, BaseReg); break;
+      case IR::OpSize::i32Bit: stlr(Src.W(), BaseReg); break;
+      case IR::OpSize::i64Bit: stlr(Src.X(), BaseReg); break;
       default: LOGMAN_MSG_A_FMT("Unhandled StoreMemTSO size: {}", OpSize); break;
       }
     }
@@ -1882,6 +2042,7 @@ DEF_OP(MemSet) {
     const auto Prefix = GetReg(Op->Prefix);
     add(TMP2, Prefix.X(), MemReg.X());
   }
+  TranslateGuestAddressInPlace(TMP2, TMP3);
 
   if (!DirectionIsInline) {
     // Backward or forwards implementation depends on flag
@@ -2116,6 +2277,8 @@ DEF_OP(MemCpy) {
   mov(TMP1, Length.X());
   mov(TMP2, MemRegDest.X());
   mov(TMP3, MemRegSrc.X());
+  TranslateGuestAddressInPlace(TMP2, TMP4);
+  TranslateGuestAddressInPlace(TMP3, TMP4);
 
   // TMP1 = Length
   // TMP2 = Dest
@@ -2396,7 +2559,7 @@ DEF_OP(CacheLineClear) {
 
   auto Op = IROp->C<IR::IROp_CacheLineClear>();
 
-  auto MemReg = GetReg(Op->Addr);
+  auto MemReg = TranslateGuestAddress(GetReg(Op->Addr), TMP2, TMP3);
 
   // Clear dcache only
   // icache doesn't matter here since the guest application shouldn't be calling clflush on JIT code.
@@ -2426,7 +2589,7 @@ DEF_OP(CacheLineClean) {
 
   auto Op = IROp->C<IR::IROp_CacheLineClean>();
 
-  auto MemReg = GetReg(Op->Addr);
+  auto MemReg = TranslateGuestAddress(GetReg(Op->Addr), TMP2, TMP3);
 
   // Clean dcache only
   // check host cacheline size again x86_64 size to ensure at least 64 bytes are cleaned
@@ -2445,7 +2608,7 @@ DEF_OP(CacheLineClean) {
 DEF_OP(CacheLineZero) {
   auto Op = IROp->C<IR::IROp_CacheLineZero>();
 
-  auto MemReg = GetReg(Op->Addr);
+  auto MemReg = TranslateGuestAddress(GetReg(Op->Addr), TMP2, TMP3);
 
   if (CTX->HostFeatures.SupportsCLZERO) {
     // We can use this instruction directly
@@ -2510,8 +2673,9 @@ DEF_OP(VStoreNonTemporal) {
   const auto Is128Bit = OpSize == IR::OpSize::i128Bit;
 
   const auto Value = GetVReg(Op->Value);
-  const auto MemReg = GetReg(Op->Addr);
-  const auto Offset = Op->Offset;
+  const bool HasLow = FEXCore::JITMemory::LowBase() != 0;
+  const auto MemReg = HasLow ? TranslateGuestAddressImm(GetReg(Op->Addr), static_cast<int32_t>(Op->Offset), TMP1, TMP2) : GetReg(Op->Addr);
+  const auto Offset = HasLow ? 0 : Op->Offset;
 
   if (Is256Bit) {
     const auto GoverningPredicate = PRED_TMP_32B.Zeroing();
@@ -2537,8 +2701,9 @@ DEF_OP(VStoreNonTemporalPair) {
   const auto ValueLow = GetVReg(Op->ValueLow);
   const auto ValueHigh = GetVReg(Op->ValueHigh);
 
-  const auto MemReg = GetReg(Op->Addr);
-  const auto Offset = Op->Offset;
+  const bool HasLow = FEXCore::JITMemory::LowBase() != 0;
+  const auto MemReg = HasLow ? TranslateGuestAddressImm(GetReg(Op->Addr), static_cast<int32_t>(Op->Offset), TMP1, TMP2) : GetReg(Op->Addr);
+  const auto Offset = HasLow ? 0 : Op->Offset;
 
   stnp(ValueLow.Q(), ValueHigh.Q(), MemReg, Offset);
 }
@@ -2552,8 +2717,9 @@ DEF_OP(VLoadNonTemporal) {
   const auto Is128Bit = OpSize == IR::OpSize::i128Bit;
 
   const auto Dst = GetVReg(Node);
-  const auto MemReg = GetReg(Op->Addr);
-  const auto Offset = Op->Offset;
+  const bool HasLow = FEXCore::JITMemory::LowBase() != 0;
+  const auto MemReg = HasLow ? TranslateGuestAddressImm(GetReg(Op->Addr), static_cast<int32_t>(Op->Offset), TMP1, TMP2) : GetReg(Op->Addr);
+  const auto Offset = HasLow ? 0 : Op->Offset;
 
   if (Is256Bit) {
     const auto GoverningPredicate = PRED_TMP_32B.Zeroing();

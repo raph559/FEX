@@ -8,6 +8,7 @@
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/JITMemory.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
@@ -61,7 +62,7 @@ namespace x64 {
         uint64_t rv;
       }* args = reinterpret_cast<ArgsRV_t*>(ArgsRV);
 
-      uint64_t Result = ::time(args->a_0);
+      uint64_t Result = ::time(FEXCore::JITMemory::LowToHostPtr(args->a_0));
       args->rv = SyscallRet(Result);
     }
 
@@ -72,7 +73,7 @@ namespace x64 {
         int rv;
       }* args = reinterpret_cast<ArgsRV_t*>(ArgsRV);
 
-      int Result = ::gettimeofday(args->tv, args->tz);
+      int Result = ::gettimeofday(FEXCore::JITMemory::LowToHostPtr(args->tv), FEXCore::JITMemory::LowToHostPtr(args->tz));
       args->rv = SyscallRet(Result);
     }
 
@@ -83,7 +84,7 @@ namespace x64 {
         int rv;
       }* args = reinterpret_cast<ArgsRV_t*>(ArgsRV);
 
-      int Result = ::clock_gettime(args->clk_id, args->tp);
+      int Result = ::clock_gettime(args->clk_id, FEXCore::JITMemory::LowToHostPtr(args->tp));
       args->rv = SyscallRet(Result);
     }
 
@@ -94,7 +95,7 @@ namespace x64 {
         int rv;
       }* args = reinterpret_cast<ArgsRV_t*>(ArgsRV);
 
-      int Result = ::clock_getres(args->clk_id, args->tp);
+      int Result = ::clock_getres(args->clk_id, FEXCore::JITMemory::LowToHostPtr(args->tp));
       args->rv = SyscallRet(Result);
     }
 
@@ -105,7 +106,7 @@ namespace x64 {
         int rv;
       }* args = reinterpret_cast<ArgsRV_t*>(ArgsRV);
 
-      int Result = FHU::Syscalls::getcpu(args->cpu, args->node);
+      int Result = FHU::Syscalls::getcpu(FEXCore::JITMemory::LowToHostPtr(args->cpu), FEXCore::JITMemory::LowToHostPtr(args->node));
       args->rv = SyscallRet(Result);
     }
 
@@ -131,14 +132,15 @@ namespace x64 {
         // Special case querying for flags
         // Since this is the syscall implementation, we need to return valid but unused data.
         // This will cause glibc to allocate a page of memory, but it ends up being unused.
-        args->opaque_state->size_of_opaque_state = FEXCore::Utils::FEX_PAGE_SIZE;
-        args->opaque_state->mmap_prot = PROT_NONE;
-        args->opaque_state->mmap_flags = MAP_NORESERVE | MAP_ANONYMOUS | MAP_PRIVATE;
+        auto* Opaque = FEXCore::JITMemory::LowToHostPtr(args->opaque_state);
+        Opaque->size_of_opaque_state = FEXCore::Utils::FEX_PAGE_SIZE;
+        Opaque->mmap_prot = PROT_NONE;
+        Opaque->mmap_flags = MAP_NORESERVE | MAP_ANONYMOUS | MAP_PRIVATE;
         args->rv = 0;
         return;
       }
 
-      int Result = ::syscall(SYS_getrandom, args->buffer, args->len, args->flags);
+      int Result = ::syscall(SYS_getrandom, FEXCore::JITMemory::LowToHostPtr(args->buffer), args->len, args->flags);
       args->rv = SyscallRet(Result);
     }
   } // namespace glibc
@@ -151,7 +153,7 @@ namespace x64 {
         uint64_t rv;
       }* args = reinterpret_cast<ArgsRV_t*>(ArgsRV);
 
-      args->rv = VDSOHandlers::TimePtr(args->a_0);
+      args->rv = VDSOHandlers::TimePtr(FEXCore::JITMemory::LowToHostPtr(args->a_0));
     }
 
     static void gettimeofday(void* ArgsRV) {
@@ -161,7 +163,7 @@ namespace x64 {
         int rv;
       }* args = reinterpret_cast<ArgsRV_t*>(ArgsRV);
 
-      args->rv = VDSOHandlers::GetTimeOfDayPtr(args->tv, args->tz);
+      args->rv = VDSOHandlers::GetTimeOfDayPtr(FEXCore::JITMemory::LowToHostPtr(args->tv), FEXCore::JITMemory::LowToHostPtr(args->tz));
     }
 
     static void clock_gettime(void* ArgsRV) {
@@ -171,7 +173,7 @@ namespace x64 {
         int rv;
       }* args = reinterpret_cast<ArgsRV_t*>(ArgsRV);
 
-      args->rv = VDSOHandlers::ClockGetTimePtr(args->clk_id, args->tp);
+      args->rv = VDSOHandlers::ClockGetTimePtr(args->clk_id, FEXCore::JITMemory::LowToHostPtr(args->tp));
     }
 
     static void clock_getres(void* ArgsRV) {
@@ -181,7 +183,7 @@ namespace x64 {
         int rv;
       }* args = reinterpret_cast<ArgsRV_t*>(ArgsRV);
 
-      args->rv = VDSOHandlers::ClockGetResPtr(args->clk_id, args->tp);
+      args->rv = VDSOHandlers::ClockGetResPtr(args->clk_id, FEXCore::JITMemory::LowToHostPtr(args->tp));
     }
 
     static void getcpu(void* ArgsRV) {
@@ -191,7 +193,7 @@ namespace x64 {
         int rv;
       }* args = reinterpret_cast<ArgsRV_t*>(ArgsRV);
 
-      args->rv = VDSOHandlers::GetCPUPtr(args->cpu, args->node);
+      args->rv = VDSOHandlers::GetCPUPtr(FEXCore::JITMemory::LowToHostPtr(args->cpu), FEXCore::JITMemory::LowToHostPtr(args->node));
     }
 
     static void getrandom(void* ArgsRV) {
@@ -204,7 +206,7 @@ namespace x64 {
         ssize_t rv;
       }* args = reinterpret_cast<ArgsRV_t*>(ArgsRV);
 
-      args->rv = VDSOHandlers::GetRandomPtr(args->buffer, args->len, args->flags, args->opaque_state, args->opaque_len);
+      args->rv = VDSOHandlers::GetRandomPtr(FEXCore::JITMemory::LowToHostPtr(args->buffer), args->len, args->flags, FEXCore::JITMemory::LowToHostPtr(args->opaque_state), args->opaque_len);
     }
   } // namespace VDSO
 
@@ -618,7 +620,8 @@ void LoadGuestVDSOSymbols(char* VDSOBase) {
   constexpr auto ELFMachine = Is64Bit ? EM_X86_64 : EM_386;
 
   // We need to load symbols we care about.
-  auto Header = reinterpret_cast<const ELFHeaderType*>(VDSOBase);
+  char* HostBase = FEXCore::JITMemory::LowToHostPtr(VDSOBase);
+  auto Header = reinterpret_cast<const ELFHeaderType*>(HostBase);
 
   // Check ELF magic.
   if (Header->e_ident[EI_MAG0] != ELFMAG0 || Header->e_ident[EI_MAG1] != ELFMAG1 || Header->e_ident[EI_MAG2] != ELFMAG2 ||
@@ -632,10 +635,10 @@ void LoadGuestVDSOSymbols(char* VDSOBase) {
   }
 
   // First walk the section headers to find the symbol table.
-  auto RawShdrs = reinterpret_cast<const ELFSHeaderType*>(VDSOBase + Header->e_shoff);
+  auto RawShdrs = reinterpret_cast<const ELFSHeaderType*>(HostBase + Header->e_shoff);
 
   const auto StrHeader = &RawShdrs[Header->e_shstrndx];
-  const char* SHStrings = VDSOBase + StrHeader->sh_offset;
+  const char* SHStrings = HostBase + StrHeader->sh_offset;
 
   struct SymbolTypes {
     const char* name;
@@ -662,12 +665,12 @@ void LoadGuestVDSOSymbols(char* VDSOBase) {
       continue;
     }
 
-    const char* StrTab = VDSOBase + StringTableHeader->sh_offset;
+    const char* StrTab = HostBase + StringTableHeader->sh_offset;
     size_t NumSymbols = SymTableHeader->sh_size / SymTableHeader->sh_entsize;
 
     for (size_t i = 0; i < NumSymbols; ++i) {
       uint64_t offset = SymTableHeader->sh_offset + i * SymTableHeader->sh_entsize;
-      auto Symbol = reinterpret_cast<const ELFSymbolType*>(VDSOBase + offset);
+      auto Symbol = reinterpret_cast<const ELFSymbolType*>(HostBase + offset);
       if (ELF32_ST_VISIBILITY(Symbol->st_other) != STV_HIDDEN && Symbol->st_value != 0) {
         const char* Name = &StrTab[Symbol->st_name];
         if (Name[0] != '\0') {
@@ -749,14 +752,14 @@ void LoadFEXGeneratedCode(FEXCore::Core::InternalThreadState* Thread, bool Is64B
 
     if (!VDSOPointers.VDSO_kernel_sigreturn) {
       VDSOPointers.VDSO_kernel_sigreturn = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(Mapping->X86GeneratedCodePtr) + CurrentCodeOffset);
-      memcpy(VDSOPointers.VDSO_kernel_sigreturn, sigreturn_32_code.data(), sigreturn_32_code.size());
+      memcpy(FEXCore::JITMemory::LowToHostPtr(VDSOPointers.VDSO_kernel_sigreturn), sigreturn_32_code.data(), sigreturn_32_code.size());
       CurrentCodeOffset += sigreturn_32_code.size();
     }
 
     if (!VDSOPointers.VDSO_kernel_rt_sigreturn) {
       VDSOPointers.VDSO_kernel_rt_sigreturn =
         reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(Mapping->X86GeneratedCodePtr) + CurrentCodeOffset);
-      memcpy(VDSOPointers.VDSO_kernel_rt_sigreturn, rt_sigreturn_32_code.data(), rt_sigreturn_32_code.size());
+      memcpy(FEXCore::JITMemory::LowToHostPtr(VDSOPointers.VDSO_kernel_rt_sigreturn), rt_sigreturn_32_code.data(), rt_sigreturn_32_code.size());
       CurrentCodeOffset += rt_sigreturn_32_code.size();
     }
   }
@@ -767,7 +770,7 @@ void LoadFEXGeneratedCode(FEXCore::Core::InternalThreadState* Thread, bool Is64B
     };
 
     VDSOPointers.VDSO_FEX_CallbackRET = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(Mapping->X86GeneratedCodePtr) + CurrentCodeOffset);
-    memcpy(VDSOPointers.VDSO_FEX_CallbackRET, CallbackRetCode.data(), CallbackRetCode.size());
+    memcpy(FEXCore::JITMemory::LowToHostPtr(VDSOPointers.VDSO_FEX_CallbackRET), CallbackRetCode.data(), CallbackRetCode.size());
     CurrentCodeOffset += CallbackRetCode.size();
   }
 
@@ -890,7 +893,7 @@ uint64_t GetVSyscallEntry(const void* VDSOBase) {
   }
 
   // Extract the vsyscall location from the VDSO header.
-  auto Header = reinterpret_cast<const Elf32_Ehdr*>(VDSOBase);
+  auto Header = FEXCore::JITMemory::LowToHostPtr(reinterpret_cast<const Elf32_Ehdr*>(VDSOBase));
 
   if (Header->e_entry) {
     return reinterpret_cast<uint64_t>(VDSOBase) + Header->e_entry;

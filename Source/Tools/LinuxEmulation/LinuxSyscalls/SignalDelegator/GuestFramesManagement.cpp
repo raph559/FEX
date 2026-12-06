@@ -14,6 +14,7 @@ $end_info$
 #include <FEXCore/Utils/ArchHelpers/Arm64.h>
 #include <FEXCore/Utils/FPState.h>
 #include <FEXCore/Utils/MathUtils.h>
+#include <FEXCore/Utils/JITMemory.h>
 
 #include <csignal>
 #include <cstddef>
@@ -124,8 +125,8 @@ static void SetXStateInfo(T* xstate, bool is_avx_enabled) {
 
 void SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* Context,
                                        FEXCore::Core::CpuStateFrame* Frame, void* ucontext) {
-  auto* guest_uctx = reinterpret_cast<FEXCore::x86_64::ucontext_t*>(Context->UContextLocation);
-  [[maybe_unused]] auto* guest_siginfo = reinterpret_cast<siginfo_t*>(Context->SigInfoLocation);
+  auto* guest_uctx = FEXCore::JITMemory::LowToHostPtr<FEXCore::x86_64::ucontext_t>(Context->UContextLocation);
+  [[maybe_unused]] auto* guest_siginfo = FEXCore::JITMemory::LowToHostPtr<siginfo_t>(Context->SigInfoLocation);
 
   // If the guest modified the RIP then we need to take special precautions here
   if (Context->OriginalRIP != guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_RIP] || Context->FaultToTopAndGeneratedException) {
@@ -171,7 +172,7 @@ void SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* Threa
     COPY_REG(RCX);
     COPY_REG(RSP);
 #undef COPY_REG
-    auto* xstate = reinterpret_cast<FEXCore::x86_64::xstate*>(guest_uctx->uc_mcontext.fpregs);
+    auto* xstate = FEXCore::JITMemory::LowToHostPtr(reinterpret_cast<FEXCore::x86_64::xstate*>(guest_uctx->uc_mcontext.fpregs));
     auto* fpstate = &xstate->fpstate;
 
     if (SupportsAVX) {
@@ -207,7 +208,7 @@ void SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* Threa
 
 void SignalDelegator::RestoreFrame_ia32(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* Context,
                                         FEXCore::Core::CpuStateFrame* Frame, void* ucontext) {
-  SigFrame_i32* guest_uctx = reinterpret_cast<SigFrame_i32*>(Context->UContextLocation);
+  SigFrame_i32* guest_uctx = FEXCore::JITMemory::LowToHostPtr<SigFrame_i32>(Context->UContextLocation);
   // If the guest modified the RIP then we need to take special precautions here
   if (Context->OriginalRIP != guest_uctx->sc.ip || Context->FaultToTopAndGeneratedException) {
     // Restore previous `InSyscallInfo` structure.
@@ -248,7 +249,7 @@ void SignalDelegator::RestoreFrame_ia32(FEXCore::Core::InternalThreadState* Thre
     COPY_REG(RCX, cx);
     COPY_REG(RSP, sp);
 #undef COPY_REG
-    auto* xstate = reinterpret_cast<FEXCore::x86::xstate*>(guest_uctx->sc.fpstate);
+    auto* xstate = FEXCore::JITMemory::LowToHostPtr<FEXCore::x86::xstate>(guest_uctx->sc.fpstate);
     auto* fpstate = &xstate->fpstate;
 
     // Extended XMM state
@@ -285,7 +286,7 @@ void SignalDelegator::RestoreFrame_ia32(FEXCore::Core::InternalThreadState* Thre
 
 void SignalDelegator::RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* Context,
                                           FEXCore::Core::CpuStateFrame* Frame, void* ucontext) {
-  RTSigFrame_i32* guest_uctx = reinterpret_cast<RTSigFrame_i32*>(Context->UContextLocation);
+  RTSigFrame_i32* guest_uctx = FEXCore::JITMemory::LowToHostPtr<RTSigFrame_i32>(Context->UContextLocation);
   // If the guest modified the RIP then we need to take special precautions here
   if (Context->OriginalRIP != guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_EIP] || Context->FaultToTopAndGeneratedException) {
 
@@ -327,7 +328,7 @@ void SignalDelegator::RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState* Th
     COPY_REG(RCX);
     COPY_REG(RSP);
 #undef COPY_REG
-    auto* xstate = reinterpret_cast<FEXCore::x86::xstate*>(guest_uctx->uc.uc_mcontext.fpregs);
+    auto* xstate = FEXCore::JITMemory::LowToHostPtr<FEXCore::x86::xstate>(guest_uctx->uc.uc_mcontext.fpregs);
     auto* fpstate = &xstate->fpstate;
 
     // Extended XMM state
@@ -406,17 +407,17 @@ uint64_t SignalDelegator::SetupFrame_x64(FEXCore::Core::InternalThreadState* Thr
   ContextBackup->UContextLocation = UContextLocation;
   ContextBackup->SigInfoLocation = SigInfoLocation;
 
-  FEXCore::x86_64::ucontext_t* guest_uctx = reinterpret_cast<FEXCore::x86_64::ucontext_t*>(UContextLocation);
-  siginfo_t* guest_siginfo = reinterpret_cast<siginfo_t*>(SigInfoLocation);
+  FEXCore::x86_64::ucontext_t* guest_uctx = FEXCore::JITMemory::LowToHostPtr<FEXCore::x86_64::ucontext_t>(UContextLocation);
+  siginfo_t* guest_siginfo = FEXCore::JITMemory::LowToHostPtr<siginfo_t>(SigInfoLocation);
   // Store where the host context lives in the guest stack.
-  *(uint64_t*)HostStackLocation = (uint64_t)ContextBackup;
+  *FEXCore::JITMemory::LowToHostPtr<uint64_t>(HostStackLocation) = (uint64_t)ContextBackup;
 
   // We have extended float information
   guest_uctx->uc_flags = FEXCore::x86_64::UC_FP_XSTATE | FEXCore::x86_64::UC_SIGCONTEXT_SS | FEXCore::x86_64::UC_STRICT_RESTORE_SS;
 
   // Pointer to where the fpreg memory is
   guest_uctx->uc_mcontext.fpregs = reinterpret_cast<FEXCore::x86_64::_libc_fpstate*>(FPStateLocation);
-  auto* xstate = reinterpret_cast<FEXCore::x86_64::xstate*>(FPStateLocation);
+  auto* xstate = FEXCore::JITMemory::LowToHostPtr<FEXCore::x86_64::xstate>(FPStateLocation);
   SetXStateInfo(xstate, SupportsAVX);
 
   guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_RIP] = ContextBackup->OriginalRIP;
@@ -511,7 +512,7 @@ uint64_t SignalDelegator::SetupFrame_x64(FEXCore::Core::InternalThreadState* Thr
   // TODO: Emulate SIGSEGV when the guest doesn't provide a restorer.
   NewGuestSP -= 8;
   if (GuestAction->restorer) {
-    *(uint64_t*)NewGuestSP = (uint64_t)GuestAction->restorer;
+    *FEXCore::JITMemory::LowToHostPtr<uint64_t>(NewGuestSP) = (uint64_t)GuestAction->restorer;
   } else {
     // XXX: Emulate SIGSEGV here
     // *(uint64_t*)NewGuestSP = SignalReturn;
@@ -549,13 +550,13 @@ uint64_t SignalDelegator::SetupFrame_ia32(FEXCore::Core::InternalThreadState* Th
   ContextBackup->UContextLocation = SigFrameLocation;
   ContextBackup->SigInfoLocation = 0;
 
-  SigFrame_i32* guest_uctx = reinterpret_cast<SigFrame_i32*>(SigFrameLocation);
+  SigFrame_i32* guest_uctx = FEXCore::JITMemory::LowToHostPtr<SigFrame_i32>(SigFrameLocation);
   // Store where the host context lives in the guest stack.
-  *(uint64_t*)HostStackLocation = (uint64_t)ContextBackup;
+  *FEXCore::JITMemory::LowToHostPtr<uint64_t>(HostStackLocation) = (uint64_t)ContextBackup;
 
   // Pointer to where the fpreg memory is
   guest_uctx->sc.fpstate = static_cast<uint32_t>(FPStateLocation);
-  auto* xstate = reinterpret_cast<FEXCore::x86::xstate*>(FPStateLocation);
+  auto* xstate = FEXCore::JITMemory::LowToHostPtr<FEXCore::x86::xstate>(FPStateLocation);
   SetXStateInfo(xstate, SupportsAVX);
 
   guest_uctx->sc.cs = Frame->State.cs_idx;
@@ -676,9 +677,9 @@ uint64_t SignalDelegator::SetupRTFrame_ia32(FEXCore::Core::InternalThreadState* 
   NewGuestSP = FEXCore::AlignDown(NewGuestSP, alignof(RTSigFrame_i32));
 
   uint64_t SigFrameLocation = NewGuestSP;
-  RTSigFrame_i32* guest_uctx = reinterpret_cast<RTSigFrame_i32*>(SigFrameLocation);
+  RTSigFrame_i32* guest_uctx = FEXCore::JITMemory::LowToHostPtr<RTSigFrame_i32>(SigFrameLocation);
   // Store where the host context lives in the guest stack.
-  *(uint64_t*)HostStackLocation = (uint64_t)ContextBackup;
+  *FEXCore::JITMemory::LowToHostPtr<uint64_t>(HostStackLocation) = (uint64_t)ContextBackup;
 
   ContextBackup->FPStateLocation = FPStateLocation;
   ContextBackup->UContextLocation = SigFrameLocation;
@@ -690,7 +691,7 @@ uint64_t SignalDelegator::SetupRTFrame_ia32(FEXCore::Core::InternalThreadState* 
 
   // Pointer to where the fpreg memory is
   guest_uctx->uc.uc_mcontext.fpregs = static_cast<uint32_t>(FPStateLocation);
-  auto* xstate = reinterpret_cast<FEXCore::x86::xstate*>(FPStateLocation);
+  auto* xstate = FEXCore::JITMemory::LowToHostPtr<FEXCore::x86::xstate>(FPStateLocation);
   SetXStateInfo(xstate, SupportsAVX);
 
   guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_CS] = Frame->State.cs_idx;

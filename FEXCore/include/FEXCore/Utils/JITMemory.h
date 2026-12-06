@@ -14,6 +14,7 @@
 //   0x4d46(1, Size)         code memory from the host (its address, where the code runs), or -errno
 //   0x4d46(2, Ptr, Size)    gives it back; -EINVAL when the host did not allocate Ptr
 //   0x4d46(3, Function)     an address JIT code can call Function at (when the host runs JIT code itself)
+//   0x4d46(5, &LowBase)     4 GiB-aligned host base of the virtual < 4 GiB guest aperture (or ENOSYS)
 // Anything else refuses the call (ENOSYS), and FEX keeps its own allocations with a distance of 0.
 namespace FEXCore::JITMemory {
 enum : uint32_t {
@@ -119,5 +120,52 @@ inline uint64_t HostCallable(uint64_t Function) {
   }
   long Thunk = HostCall(3, static_cast<long>(Function));
   return Thunk < 0 && Thunk > -4096 ? Function : static_cast<uint64_t>(Thunk);
+}
+
+// Virtual < 4 GiB aperture for hosts (iOS) that forbid user mappings below 4 GiB.
+// Lazily activated on non-PIE / 32-bit ELFs or first MAP_32BIT / low MAP_FIXED.
+inline std::atomic<uint64_t> LowMemBase {0};
+inline std::atomic<int> LowMemState {0}; // 0 = unknown, 1 = active, -1 = unavailable
+
+inline uint64_t LowBase() {
+  return LowMemBase.load(std::memory_order_acquire);
+}
+
+inline uint64_t EnsureLowMem() {
+  int State = LowMemState.load(std::memory_order_acquire);
+  if (State == 1) {
+    return LowMemBase.load(std::memory_order_relaxed);
+  }
+  if (State == -1) {
+    return 0;
+  }
+  uint64_t Base = 0;
+  if (HostCall(5, reinterpret_cast<long>(&Base)) == 0 && Base != 0) {
+    LowMemBase.store(Base, std::memory_order_relaxed);
+    LowMemState.store(1, std::memory_order_release);
+    return Base;
+  }
+  LowMemState.store(-1, std::memory_order_release);
+  return 0;
+}
+
+inline uint64_t LowToHost(uint64_t Addr) {
+  if (Addr != 0 && (Addr >> 32) == 0) {
+    uint64_t Base = LowBase();
+    if (Base) {
+      return Addr + Base;
+    }
+  }
+  return Addr;
+}
+
+template<typename T>
+inline T* LowToHostPtr(T* Ptr) {
+  return reinterpret_cast<T*>(LowToHost(reinterpret_cast<uint64_t>(Ptr)));
+}
+
+template<typename T = void>
+inline T* LowToHostPtr(uint64_t Addr) {
+  return reinterpret_cast<T*>(LowToHost(Addr));
 }
 } // namespace FEXCore::JITMemory

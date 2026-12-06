@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "LinuxSyscalls/Syscalls.h"
+#include <FEXCore/Utils/JITMemory.h>
 
 namespace FEX::HLE::FaultSafeUserMemAccess {
 #ifdef ARCHITECTURE_arm64
-__attribute__((naked)) size_t CopyFromUser(void* Dest, const void* Src, size_t Size) {
+[[gnu::noinline]] static __attribute__((naked)) size_t CopyFromUserImpl(void* Dest, const void* Src, size_t Size) {
   __asm volatile(R"(
   // Early exit if a memcpy of size zero.
   cbz x2, 2f;
@@ -22,7 +23,11 @@ __attribute__((naked)) size_t CopyFromUser(void* Dest, const void* Src, size_t S
                    : "memory");
 }
 
-__attribute__((naked)) size_t CopyToUser(void* Dest, const void* Src, size_t Size) {
+size_t CopyFromUser(void* Dest, const void* Src, size_t Size) {
+  return CopyFromUserImpl(Dest, FEXCore::JITMemory::LowToHostPtr(Src), Size);
+}
+
+[[gnu::noinline]] static __attribute__((naked)) size_t CopyToUserImpl(void* Dest, const void* Src, size_t Size) {
   __asm volatile(R"(
   // Early exit if a memcpy of size zero.
   cbz x2, 2f;
@@ -39,6 +44,10 @@ __attribute__((naked)) size_t CopyToUser(void* Dest, const void* Src, size_t Siz
     ret;
   )" ::
                    : "memory");
+}
+
+size_t CopyToUser(void* Dest, const void* Src, size_t Size) {
+  return CopyToUserImpl(FEXCore::JITMemory::LowToHostPtr(Dest), Src, Size);
 }
 
 extern "C" uint64_t CopyFromUser_FaultInst;
@@ -107,15 +116,15 @@ __attribute__((naked)) bool VerifyIsStringReadableMaxSizeImpl(const char* Src, s
 }
 
 void VerifyIsReadable(const void* Src, size_t Size) {
-  LOGMAN_THROW_A_FMT(VerifyIsReadableImpl(Src, Size), "EFAULT needs readable!");
+  LOGMAN_THROW_A_FMT(VerifyIsReadableImpl(FEXCore::JITMemory::LowToHostPtr(Src), Size), "EFAULT needs readable!");
 }
 
 void VerifyIsStringReadable(const char* Src) {
-  LOGMAN_THROW_A_FMT(VerifyIsStringReadableMaxSizeImpl(Src, ~0ULL), "EFAULT needs string readable!");
+  LOGMAN_THROW_A_FMT(VerifyIsStringReadableMaxSizeImpl(FEXCore::JITMemory::LowToHostPtr(Src), ~0ULL), "EFAULT needs string readable!");
 }
 
 void VerifyIsStringReadableMaxSize(const char* Src, size_t MaxSize) {
-  LOGMAN_THROW_A_FMT(VerifyIsStringReadableMaxSizeImpl(Src, MaxSize), "EFAULT needs string readable!");
+  LOGMAN_THROW_A_FMT(VerifyIsStringReadableMaxSizeImpl(FEXCore::JITMemory::LowToHostPtr(Src), MaxSize), "EFAULT needs string readable!");
 }
 
 void VerifyIsReadableOrNull(const void* Src, size_t Size) {
@@ -123,14 +132,14 @@ void VerifyIsReadableOrNull(const void* Src, size_t Size) {
     return;
   }
 
-  LOGMAN_THROW_A_FMT(VerifyIsReadableImpl(Src, Size), "EFAULT needs readable!");
+  LOGMAN_THROW_A_FMT(VerifyIsReadableImpl(FEXCore::JITMemory::LowToHostPtr(Src), Size), "EFAULT needs readable!");
 }
 
 void VerifyIsWritable(void* Src, size_t Size) {
   ///< Checking if writable needs to check if readable first.
   VerifyIsReadable(Src, Size);
 
-  LOGMAN_THROW_A_FMT(VerifyIsOnlyWritable(Src, Size), "EFAULT needs writable!");
+  LOGMAN_THROW_A_FMT(VerifyIsOnlyWritable(FEXCore::JITMemory::LowToHostPtr(Src), Size), "EFAULT needs writable!");
 }
 
 void VerifyIsWritableOrNull(void* Src, size_t Size) {
@@ -140,7 +149,7 @@ void VerifyIsWritableOrNull(void* Src, size_t Size) {
 
   ///< Checking if writable needs to check if readable first.
   VerifyIsReadable(Src, Size);
-  LOGMAN_THROW_A_FMT(VerifyIsOnlyWritable(Src, Size), "EFAULT needs writable!");
+  LOGMAN_THROW_A_FMT(VerifyIsOnlyWritable(FEXCore::JITMemory::LowToHostPtr(Src), Size), "EFAULT needs writable!");
 }
 
 extern "C" uint64_t UserReadable_FaultInst;

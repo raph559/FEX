@@ -316,6 +316,13 @@ private:
     return IsFPR(IR::PhysicalRegister(Wrap).AsRegClass());
   }
 
+  void TranslateGuestAddressInPlace(ARMEmitter::Register Reg, ARMEmitter::Register Scratch);
+  [[nodiscard]]
+  ARMEmitter::Register TranslateGuestAddress(ARMEmitter::Register Addr, ARMEmitter::Register Out, ARMEmitter::Register Scratch);
+  [[nodiscard]]
+  ARMEmitter::Register TranslateGuestAddressImm(ARMEmitter::Register Base, int64_t Imm, ARMEmitter::Register Out,
+                                                ARMEmitter::Register Scratch);
+
   [[nodiscard]]
   ARMEmitter::ExtendedMemOperand GenerateMemOperand(IR::OpSize AccessSize, ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset,
                                                     IR::MemOffsetType OffsetType, uint8_t OffsetScale);

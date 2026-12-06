@@ -13,6 +13,7 @@ $end_info$
 #include "Common/Linux/SBRKAllocations.h"
 #include "PortabilityInfo.h"
 #include "ELFCodeLoader.h"
+#include <FEXCore/Utils/JITMemory.h>
 #include "VDSO_Emulation.h"
 #include "LinuxSyscalls/GdbServer.h"
 #include "LinuxSyscalls/LinuxAllocator.h"
@@ -151,6 +152,10 @@ fextl::vector<FEXCore::Allocator::MemoryRegion> InitMemoryRegions(bool Is64Bit) 
     return FEXCore::Allocator::Setup48BitAllocatorIfExists(PageSize > 0 ? PageSize : FEXCore::Utils::FEX_PAGE_SIZE);
   }
 
+  if (FEXCore::JITMemory::EnsureLowMem() != 0) {
+    return {};
+  }
+
   // Reserve [0x1_0000_0000, 0x2_0000_0000).
   // Safety net if 32-bit address calculation overflows in to 64-bit range.
   constexpr uint64_t First64BitAddr = 0x1'0000'0000ULL;
@@ -160,6 +165,10 @@ fextl::vector<FEXCore::Allocator::MemoryRegion> InitMemoryRegions(bool Is64Bit) 
 fextl::unique_ptr<FEX::HLE::MemAllocator> InitAllocator(bool Is64Bit) {
   if (Is64Bit) {
     return {};
+  }
+
+  if (FEXCore::JITMemory::EnsureLowMem() != 0) {
+    return FEX::HLE::Create32BitAllocator();
   }
 
   const auto PageSize = sysconf(_SC_PAGESIZE);
@@ -518,6 +527,9 @@ int main(int argc, char** argv, char** const envp) {
   // Setup Thread handlers, so FEXCore can create threads.
   auto StackTracker = FEX::LinuxEmulation::Threads::SetupThreadHandlers();
 
+  if (Loader.NeedsLowMem()) {
+    FEXCore::JITMemory::EnsureLowMem();
+  }
   auto MemoryRegions = FEX::Allocator::InitMemoryRegions(Loader.Is64BitMode());
   auto Allocator = FEX::Allocator::InitAllocator(Loader.Is64BitMode());
 

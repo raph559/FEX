@@ -312,14 +312,24 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
   std::optional<FEXCore::ExecutableFileSectionInfo> CachedSection;
   bool PendingResourceDeletion;
 
+  constexpr int FEX_MAP_FIXED_NOREPLACE = 0x100000;
+  const bool Fixed = (flags & MAP_FIXED) || (flags & FEX_MAP_FIXED_NOREPLACE);
+  const bool LowFixed = Fixed && addr != nullptr && (reinterpret_cast<uintptr_t>(addr) >> 32) == 0;
+  const bool Map32Bit = !Is64Bit || (flags & FEX::HLE::X86_64_MAP_32BIT);
+  if ((Map32Bit || LowFixed) && FEXCore::JITMemory::LowBase() == 0) {
+    if (FEXCore::JITMemory::EnsureLowMem() != 0 && Thread) {
+      // Existing JIT blocks were compiled without < 4 GiB translation; drop them all.
+      TM.InvalidateGuestCodeRange(Thread, 0, 1ULL << 48);
+    }
+  }
+
   {
     // NOTE: Frontend calls this with a nullptr Thread during initialization, but
     //       providing this code with a valid Thread object earlier would allow
     //       us to be more optimal by using GuardSignalDeferringSection instead
     auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(VMATracking.Mutex, Thread);
 
-    bool Map32Bit = !Is64Bit || (flags & FEX::HLE::X86_64_MAP_32BIT);
-    if (Map32Bit) {
+    if (Map32Bit || LowFixed) {
       Result = (uint64_t)Get32BitAllocator()->Mmap((void*)addr, length, prot, flags, fd, offset);
       if (FEX::HLE::HasSyscallError(Result)) {
         return reinterpret_cast<void*>(Result);

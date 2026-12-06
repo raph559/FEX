@@ -18,6 +18,7 @@
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/TypeDefines.h>
 #include <FEXCore/Utils/FileLoading.h>
+#include <FEXCore/Utils/JITMemory.h>
 #include <FEXCore/fextl/list.h>
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/vector.h>
@@ -169,7 +170,7 @@ class ELFCodeLoader final : public FEX::CodeLoader {
 
         // Only clear padding bytes if the section is writable
         if (Header.p_flags & PF_W) {
-          memset((void*)BSSStart, 0, BSSPageStart - BSSStart);
+          memset(FEXCore::JITMemory::LowToHostPtr(BSSStart), 0, BSSPageStart - BSSStart);
         }
 
         if (BSSPageStart != BSSPageEnd) {
@@ -387,6 +388,10 @@ public:
   std::optional<uintptr_t> LoadMainElfFile(uintptr_t* BrkBase, FEX::HLE::SyscallMmapInterface* const Handler,
                                            FEXCore::Core::InternalThreadState* Thread, uint64_t LoadHint = 0) {
     return LoadElfFile(MainElf, BrkBase, Handler, Thread, LoadHint);
+  }
+
+  bool NeedsLowMem() const {
+    return !Is64BitMode() || MainElf.ehdr.e_type != ET_DYN;
   }
 
   bool MapMemory(FEX::HLE::SyscallMmapInterface* const Handler, FEXCore::Core::InternalThreadState* Thread) {
@@ -662,7 +667,7 @@ public:
           0xcd, 0x80, // int 0x80
           0xc3,       // ret
         };
-        memcpy(VSyscallPage, VSyscallCode, sizeof(VSyscallCode));
+        memcpy(FEXCore::JITMemory::LowToHostPtr(VSyscallPage), VSyscallCode, sizeof(VSyscallCode));
         mprotect(VSyscallPage, FEXCore::Utils::FEX_PAGE_SIZE, PROT_READ);
         VSyscallEntry = reinterpret_cast<uint64_t>(VSyscallPage);
       }
@@ -695,19 +700,20 @@ public:
   static void SetupPointers(uintptr_t StackPointer, uint64_t AuxVOffset, uint64_t ArgumentOffset, uint64_t EnvpOffset,
                             const fextl::vector<fextl::string>& Args, const fextl::vector<fextl::string>& EnvironmentVariables,
                             const fextl::list<auxv_t>& AuxVariables, uint64_t* AuxTabBase, uint64_t* AuxTabSize) {
+    const uintptr_t HostStack = FEXCore::JITMemory::LowToHost(StackPointer);
     // Pointer list offsets
-    PointerType* ArgumentPointers = reinterpret_cast<PointerType*>(StackPointer + PointerSize);
-    PointerType* PadPointers = reinterpret_cast<PointerType*>(StackPointer + PointerSize + Args.size() * PointerSize);
-    PointerType* EnvpPointers = reinterpret_cast<PointerType*>(StackPointer + PointerSize + Args.size() * PointerSize + PointerSize);
-    AuxType* AuxVPointers = reinterpret_cast<AuxType*>(StackPointer + AuxVOffset);
+    PointerType* ArgumentPointers = reinterpret_cast<PointerType*>(HostStack + PointerSize);
+    PointerType* PadPointers = reinterpret_cast<PointerType*>(HostStack + PointerSize + Args.size() * PointerSize);
+    PointerType* EnvpPointers = reinterpret_cast<PointerType*>(HostStack + PointerSize + Args.size() * PointerSize + PointerSize);
+    AuxType* AuxVPointers = reinterpret_cast<AuxType*>(HostStack + AuxVOffset);
 
     // Arguments memory lives after everything else
-    uint8_t* ArgumentBackingBase = reinterpret_cast<uint8_t*>(StackPointer + ArgumentOffset);
-    uint8_t* EnvpBackingBase = reinterpret_cast<uint8_t*>(StackPointer + EnvpOffset);
+    uint8_t* ArgumentBackingBase = reinterpret_cast<uint8_t*>(HostStack + ArgumentOffset);
+    uint8_t* EnvpBackingBase = reinterpret_cast<uint8_t*>(HostStack + EnvpOffset);
     PointerType ArgumentBackingBaseGuest = StackPointer + ArgumentOffset;
     PointerType EnvpBackingBaseGuest = StackPointer + EnvpOffset;
 
-    *reinterpret_cast<PointerType*>(StackPointer + 0) = Args.size();
+    *reinterpret_cast<PointerType*>(HostStack + 0) = Args.size();
     PadPointers[0] = 0;
 
     // If we don't have any, just make sure the first is nullptr
@@ -755,7 +761,7 @@ public:
       ++i;
     }
 
-    *AuxTabBase = reinterpret_cast<uint64_t>(AuxVPointers);
+    *AuxTabBase = StackPointer + AuxVOffset;
     *AuxTabSize = sizeof(AuxType) * AuxVariables.size();
   }
 
@@ -873,7 +879,7 @@ public:
 
     // Setup our AUXP values that need memory now that the stack is setup
     AuxPlatform->val = StackPointer + PlatformNameLocation;
-    char* PlatformLoc = reinterpret_cast<char*>(AuxPlatform->val);
+    char* PlatformLoc = FEXCore::JITMemory::LowToHostPtr<char>(AuxPlatform->val);
     memset(PlatformLoc, 0, platform_string_max_size);
     if (Is64BitMode()) {
       strncpy(PlatformLoc, platform_name_x86_64.data(), platform_string_max_size);
@@ -883,7 +889,7 @@ public:
 
     // Random value is always 128bits
     AuxRandom->val = StackPointer + RandomNumberLocation;
-    uint64_t* RandomLoc = reinterpret_cast<uint64_t*>(AuxRandom->val);
+    uint64_t* RandomLoc = FEXCore::JITMemory::LowToHostPtr<uint64_t>(AuxRandom->val);
     uint64_t* HostRandom = reinterpret_cast<uint64_t*>(getauxval(AT_RANDOM));
     if (HostRandom) {
       // Pass through the host's random values
@@ -901,7 +907,7 @@ public:
 
     // Setup ExecFN aux
     AuxExecFN->val = StackPointer + ExecFNLocation;
-    const auto InvocationName = reinterpret_cast<char*>(AuxExecFN->val);
+    const auto InvocationName = FEXCore::JITMemory::LowToHostPtr<char>(AuxExecFN->val);
     strncpy(InvocationName, ApplicationArgs[0].c_str(), ApplicationArgs[0].size() + 1);
 
     // Stack setup

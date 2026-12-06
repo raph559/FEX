@@ -8,6 +8,7 @@ $end_info$
 #include "Interface/Context/Context.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/JIT/JITClass.h"
+#include <FEXCore/Utils/JITMemory.h>
 
 namespace FEXCore::CPU {
 DEF_OP(CASPair) {
@@ -21,6 +22,23 @@ DEF_OP(CASPair) {
   auto Desired0 = GetReg(Op->DesiredLo);
   auto Desired1 = GetReg(Op->DesiredHi);
   auto MemSrc = GetReg(Op->Addr);
+  const bool HasLow = FEXCore::JITMemory::LowBase() != 0;
+  ARMEmitter::Register SavedAddrReg = ARMEmitter::Reg::r4;
+  if (HasLow) {
+    constexpr ARMEmitter::Register Candidates[] = {
+      ARMEmitter::Reg::r4, ARMEmitter::Reg::r5, ARMEmitter::Reg::r6, ARMEmitter::Reg::r7,
+      ARMEmitter::Reg::r9, ARMEmitter::Reg::r10, ARMEmitter::Reg::r11, ARMEmitter::Reg::r12,
+      ARMEmitter::Reg::r13, ARMEmitter::Reg::r14,
+    };
+    for (auto C : Candidates) {
+      if (C != Dst0 && C != Dst1 && C != Expected0 && C != Expected1 && C != Desired0 && C != Desired1) {
+        SavedAddrReg = C;
+        break;
+      }
+    }
+    str<ARMEmitter::IndexType::PRE>(SavedAddrReg.X(), ARMEmitter::Reg::rsp, -16);
+    MemSrc = TranslateGuestAddress(MemSrc, SavedAddrReg, TMP1);
+  }
 
   const auto EmitSize = IROp->ElementSize == IR::OpSize::i64Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -87,6 +105,9 @@ DEF_OP(CASPair) {
     // Restore
     msr(ARMEmitter::SystemRegister::NZCV, TMP1);
   }
+  if (HasLow) {
+    ldr<ARMEmitter::IndexType::POST>(SavedAddrReg.X(), ARMEmitter::Reg::rsp, 16);
+  }
 }
 
 DEF_OP(CAS) {
@@ -99,7 +120,7 @@ DEF_OP(CAS) {
 
   auto Expected = GetReg(Op->Expected);
   auto Desired = GetReg(Op->Desired);
-  auto MemSrc = GetReg(Op->Addr);
+  auto MemSrc = TranslateGuestAddress(GetReg(Op->Addr), TMP1, TMP2);
   auto Dst = GetReg(Node);
 
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -146,7 +167,7 @@ DEF_OP(AtomicSwap) {
                                                                                                                                  "d CAS "
                                                                                                                                  "size");
 
-  auto MemSrc = GetReg(Op->Addr);
+  auto MemSrc = TranslateGuestAddress(GetReg(Op->Addr), TMP1, TMP2);
   auto Src = GetReg(Op->Value);
 
   const auto EmitSize = ConvertSize(IROp);
@@ -172,7 +193,7 @@ DEF_OP(AtomicFetchAdd) {
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
-  auto MemSrc = GetReg(Op->Addr);
+  auto MemSrc = TranslateGuestAddress(GetReg(Op->Addr), TMP1, TMP2);
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -193,7 +214,7 @@ DEF_OP(AtomicFetchSub) {
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
-  auto MemSrc = GetReg(Op->Addr);
+  auto MemSrc = TranslateGuestAddress(GetReg(Op->Addr), TMP1, TMP2);
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -215,7 +236,7 @@ DEF_OP(AtomicFetchAnd) {
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
-  auto MemSrc = GetReg(Op->Addr);
+  auto MemSrc = TranslateGuestAddress(GetReg(Op->Addr), TMP1, TMP2);
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -237,7 +258,7 @@ DEF_OP(AtomicFetchCLR) {
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
-  auto MemSrc = GetReg(Op->Addr);
+  auto MemSrc = TranslateGuestAddress(GetReg(Op->Addr), TMP1, TMP2);
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -258,7 +279,7 @@ DEF_OP(AtomicFetchOr) {
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
-  auto MemSrc = GetReg(Op->Addr);
+  auto MemSrc = TranslateGuestAddress(GetReg(Op->Addr), TMP1, TMP2);
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -279,7 +300,7 @@ DEF_OP(AtomicFetchXor) {
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
-  auto MemSrc = GetReg(Op->Addr);
+  auto MemSrc = TranslateGuestAddress(GetReg(Op->Addr), TMP1, TMP2);
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -300,7 +321,7 @@ DEF_OP(AtomicFetchNeg) {
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
-  auto MemSrc = GetReg(Op->Addr);
+  auto MemSrc = TranslateGuestAddress(GetReg(Op->Addr), TMP1, TMP2);
 
   if (CTX->HostFeatures.SupportsAtomics) {
     // Use a CAS loop to avoid needing to emulate unaligned LLSC atomics

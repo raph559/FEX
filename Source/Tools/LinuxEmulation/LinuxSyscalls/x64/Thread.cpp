@@ -7,6 +7,7 @@ $end_info$
 
 #include "LinuxSyscalls/SignalDelegator.h"
 #include "LinuxSyscalls/Syscalls.h"
+#include <FEXCore/Utils/JITMemory.h>
 #include "LinuxSyscalls/x64/Syscalls.h"
 #include "LinuxSyscalls/x64/Thread.h"
 
@@ -293,7 +294,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
 
     if (argv) {
       for (int i = 0; argv[i]; i++) {
-        Args.push_back(argv[i]);
+        Args.push_back(FEXCore::JITMemory::LowToHostPtr(argv[i]));
       }
 
       Args.push_back(nullptr);
@@ -301,7 +302,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
 
     if (envp) {
       for (int i = 0; envp[i]; i++) {
-        Envp.push_back(envp[i]);
+        Envp.push_back(FEXCore::JITMemory::LowToHostPtr(envp[i]));
       }
 
       Envp.push_back(nullptr);
@@ -322,7 +323,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
 
                               if (argv) {
                                 for (int i = 0; argv[i]; i++) {
-                                  Args.push_back(argv[i]);
+                                  Args.push_back(FEXCore::JITMemory::LowToHostPtr(argv[i]));
                                 }
 
                                 Args.push_back(nullptr);
@@ -330,7 +331,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
 
                               if (envp) {
                                 for (int i = 0; envp[i]; i++) {
-                                  Envp.push_back(envp[i]);
+                                  Envp.push_back(FEXCore::JITMemory::LowToHostPtr(envp[i]));
                                 }
 
                                 Envp.push_back(nullptr);

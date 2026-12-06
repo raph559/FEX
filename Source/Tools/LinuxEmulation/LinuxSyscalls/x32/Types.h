@@ -8,6 +8,7 @@ $end_info$
 #pragma once
 
 #include <FEXCore/Utils/CompilerDefs.h>
+#include <FEXCore/Utils/JITMemory.h>
 
 #include <cstddef>
 #include <linux/types.h>
@@ -84,13 +85,13 @@ public:
   // In the case of non-void type, we can index the pointer
   template<typename T2 = T, typename = std::enable_if<!std::is_same<T2, void>::value, T2>>
   T2& operator[](size_t idx) const {
-    return *reinterpret_cast<T2*>(Ptr + sizeof(T2) * idx);
+    return reinterpret_cast<T2*>(Interpret())[idx];
   }
 
   // In the case of void type, we need to trivially convert
   template<typename T2 = T, typename = std::enable_if<std::is_same<T2, void>::value, T2>>
   operator T2*() const {
-    return reinterpret_cast<T2*>(Ptr);
+    return FEXCore::JITMemory::LowToHostPtr<T2>(static_cast<uint64_t>(Ptr));
   }
 
   operator T*() const {
@@ -109,7 +110,7 @@ public:
 
 private:
   T* Interpret() const {
-    return reinterpret_cast<T*>(Ptr);
+    return FEXCore::JITMemory::LowToHostPtr<T>(static_cast<uint64_t>(Ptr));
   }
 };
 static_assert(std::is_trivially_copyable_v<compat_ptr<void>>);

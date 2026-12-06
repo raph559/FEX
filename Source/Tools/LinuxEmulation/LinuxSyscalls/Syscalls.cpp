@@ -16,6 +16,7 @@ $end_info$
 #include "LinuxSyscalls/LinuxAllocator.h"
 #include "LinuxSyscalls/SignalDelegator.h"
 #include "LinuxSyscalls/Syscalls.h"
+#include <FEXCore/Utils/JITMemory.h>
 #include "LinuxSyscalls/Syscalls/Thread.h"
 #include "LinuxSyscalls/Utils/Threads.h"
 #include "LinuxSyscalls/x32/Syscalls.h"
@@ -842,20 +843,27 @@ uint64_t SyscallHandler::HandleSyscall(FEXCore::Core::CpuStateFrame* Frame, FEXC
   }
 
   auto& Def = Definitions[Args->Argument[0]];
+  uint64_t CallArgs[6] = {
+    Args->Argument[1], Args->Argument[2], Args->Argument[3],
+    Args->Argument[4], Args->Argument[5], Args->Argument[6],
+  };
+  if (Def.PtrArgMask && FEXCore::JITMemory::LowBase() != 0) {
+    uint8_t Mask = Def.PtrArgMask;
+    for (int i = 0; i < 6; ++i) {
+      if (Mask & (1U << i)) {
+        CallArgs[i] = FEXCore::JITMemory::LowToHost(CallArgs[i]);
+      }
+    }
+  }
   uint64_t Result {};
   switch (Def.NumArgs) {
   case 0: Result = std::invoke(Def.Ptr0, Frame); break;
-  case 1: Result = std::invoke(Def.Ptr1, Frame, Args->Argument[1]); break;
-  case 2: Result = std::invoke(Def.Ptr2, Frame, Args->Argument[1], Args->Argument[2]); break;
-  case 3: Result = std::invoke(Def.Ptr3, Frame, Args->Argument[1], Args->Argument[2], Args->Argument[3]); break;
-  case 4: Result = std::invoke(Def.Ptr4, Frame, Args->Argument[1], Args->Argument[2], Args->Argument[3], Args->Argument[4]); break;
-  case 5:
-    Result = std::invoke(Def.Ptr5, Frame, Args->Argument[1], Args->Argument[2], Args->Argument[3], Args->Argument[4], Args->Argument[5]);
-    break;
-  case 6:
-    Result = std::invoke(Def.Ptr6, Frame, Args->Argument[1], Args->Argument[2], Args->Argument[3], Args->Argument[4], Args->Argument[5],
-                         Args->Argument[6]);
-    break;
+  case 1: Result = std::invoke(Def.Ptr1, Frame, CallArgs[0]); break;
+  case 2: Result = std::invoke(Def.Ptr2, Frame, CallArgs[0], CallArgs[1]); break;
+  case 3: Result = std::invoke(Def.Ptr3, Frame, CallArgs[0], CallArgs[1], CallArgs[2]); break;
+  case 4: Result = std::invoke(Def.Ptr4, Frame, CallArgs[0], CallArgs[1], CallArgs[2], CallArgs[3]); break;
+  case 5: Result = std::invoke(Def.Ptr5, Frame, CallArgs[0], CallArgs[1], CallArgs[2], CallArgs[3], CallArgs[4]); break;
+  case 6: Result = std::invoke(Def.Ptr6, Frame, CallArgs[0], CallArgs[1], CallArgs[2], CallArgs[3], CallArgs[4], CallArgs[5]); break;
   // for missing syscalls
   case 255: return std::invoke(Def.Ptr1, Frame, Args->Argument[0]);
   default:

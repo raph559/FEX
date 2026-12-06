@@ -47,13 +47,14 @@ public:
 #ifdef DEBUG_STRACE
                           const fextl::string& TraceFormatString,
 #endif
-                          void* SyscallHandler, int ArgumentCount) override {
+                          void* SyscallHandler, int ArgumentCount, uint8_t PtrArgMask = 0) override {
     auto& Def = Definitions.at(SyscallNumber);
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
     LOGMAN_THROW_A_FMT(Def.Ptr == reinterpret_cast<void*>(&UnimplementedSyscall), "Oops overwriting sysall problem, {}", SyscallNumber);
 #endif
     Def.Ptr = SyscallHandler;
     Def.NumArgs = ArgumentCount;
+    Def.PtrArgMask = PtrArgMask;
 #ifdef DEBUG_STRACE
     Def.StraceFmt = TraceFormatString;
 #endif
@@ -75,16 +76,34 @@ CreateHandler(FEXCore::Context::Context* ctx, FEX::HLE::SignalDelegator* _Signal
 // RegisterSyscall base
 // Deduces return, args... from the function passed
 // Does not work with lambas, because they are objects with operator (), not functions
+inline bool IsRawVASyscall64(int SyscallNumber) {
+  switch (SyscallNumber) {
+  case SYSCALL_x64_mmap:
+  case SYSCALL_x64_munmap:
+  case SYSCALL_x64_mprotect:
+  case SYSCALL_x64_mremap:
+  case SYSCALL_x64_brk:
+  case SYSCALL_x64_madvise:
+  case SYSCALL_x64_shmat:
+  case SYSCALL_x64_shmdt:
+  case SYSCALL_x64_clone:
+    return true;
+  default:
+    return false;
+  }
+}
+
 template<typename R, typename... Args>
 void RegisterSyscall(SyscallHandler* Handler, int SyscallNumber, const char* Name, R (*fn)(FEXCore::Core::CpuStateFrame* Frame, Args...)) {
 #ifdef DEBUG_STRACE
   auto TraceFormatString = fextl::string(Name) + "(" + CollectArgsFmtString<Args...>() + ") = {}";
 #endif
+  const uint8_t PtrMask = IsRawVASyscall64(SyscallNumber) ? 0 : SyscallHandler::ComputePtrArgMask<Args...>();
   Handler->RegisterSyscall_64(SyscallNumber,
 #ifdef DEBUG_STRACE
                               TraceFormatString,
 #endif
-                              reinterpret_cast<void*>(fn), sizeof...(Args));
+                              reinterpret_cast<void*>(fn), sizeof...(Args), PtrMask);
 }
 
 // Generic RegisterSyscall for lambdas

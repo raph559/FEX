@@ -627,7 +627,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
 #ifdef ZYDIS_DISASSEMBLER
         if (FEXCore::Config::Get_X86DISASSEMBLE()) {
-          const uint8_t* InstBytes = reinterpret_cast<const uint8_t*>(InstAddress);
+          const uint8_t* InstBytes = FEXCore::JITMemory::LowToHostPtr<const uint8_t>(InstAddress);
           ZydisDisassembledInstruction ZydisInst;
           if (ZYAN_SUCCESS(ZydisDisassembleIntel(ZydisMachineMode, InstAddress, InstBytes, DecodedInfo->InstSize, &ZydisInst))) {
             LogMan::Msg::IFmt("    {:#x}: {}", InstAddress, ZydisInst.text);
@@ -966,7 +966,7 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
 static uint64_t HashBlockSource(const fextl::vector<std::pair<uint64_t, uint64_t>>& Ranges) {
   uint64_t Hash = 0;
   for (const auto& [Start, Size] : Ranges) {
-    Hash = XXH3_64bits_withSeed(reinterpret_cast<const void*>(Start), Size, Hash);
+    Hash = XXH3_64bits_withSeed(JITMemory::LowToHostPtr<const void>(Start), Size, Hash);
   }
   return Hash;
 }

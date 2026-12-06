@@ -8,6 +8,7 @@ $end_info$
 
 #include "Interface/Context/Context.h"
 #include "Interface/Core/Frontend.h"
+#include <FEXCore/Utils/JITMemory.h>
 #include "Interface/Core/X86Tables/X86Tables.h"
 #include "Interface/Core/LookupCache.h"
 
@@ -1362,9 +1363,10 @@ const Decoder::DecodeStream Decoder::AdjustAddrForSpecialRegion(const uint8_t* _
     };
   }
 
+  const uint8_t* GuestPtr = _InstStream - EntryPoint + RIP;
   return DecodeStream {
-    .InstStream = _InstStream - EntryPoint + RIP,
-    .AdjustedInstStream = _InstStream - EntryPoint + RIP,
+    .InstStream = GuestPtr,
+    .AdjustedInstStream = FEXCore::JITMemory::LowToHostPtr(GuestPtr),
   };
 }
 

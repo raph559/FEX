@@ -9,6 +9,7 @@ $end_info$
 
 #include "LinuxSyscalls/SignalDelegator.h"
 #include "LinuxSyscalls/Syscalls.h"
+#include <FEXCore/Utils/JITMemory.h>
 #include "LinuxSyscalls/Syscalls/Thread.h"
 #include "LinuxSyscalls/x64/Syscalls.h"
 #include "LinuxSyscalls/x64/Thread.h"
@@ -500,7 +501,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
                               return -EINVAL;
                             }
 
-                            void* addr = reinterpret_cast<void*>(arg2);
+                            void* addr = FEXCore::JITMemory::LowToHostPtr<void>(arg2);
                             size_t UserSize = reinterpret_cast<size_t>(arg3);
 
                             const auto auxv = FEX::HLE::_SyscallHandler->GetCodeLoader()->GetAuxv();
@@ -508,7 +509,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
                             const auto auxvSize = auxv.size;
                             size_t MinSize = std::min(auxvSize, UserSize);
 
-                            memcpy(addr, reinterpret_cast<void*>(auxvBase), MinSize);
+                            memcpy(addr, FEXCore::JITMemory::LowToHostPtr<void>(auxvBase), MinSize);
 
                             // Returns the size of auxv without truncation.
                             return auxvSize;
@@ -538,11 +539,11 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
       Result = 0;
       break;
     case 0x1003: // ARCH_GET_FS
-      *reinterpret_cast<uint64_t*>(addr) = Frame->State.fs_cached;
+      *FEXCore::JITMemory::LowToHostPtr<uint64_t>(addr) = Frame->State.fs_cached;
       Result = 0;
       break;
     case 0x1004: // ARCH_GET_GS
-      *reinterpret_cast<uint64_t*>(addr) = Frame->State.gs_cached;
+      *FEXCore::JITMemory::LowToHostPtr<uint64_t>(addr) = Frame->State.gs_cached;
       Result = 0;
       break;
     case 0x3001:        // ARCH_CET_STATUS
