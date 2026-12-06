@@ -78,6 +78,13 @@ bool SyscallHandler::HandleSegfault(FEXCore::Core::InternalThreadState* Thread, 
       return true;
     }
 
+    // A write to a page of code faults on its protection. A fault where nothing is mapped is not one, even in a
+    // writable guest mapping: host code given a guest address below 4 GiB without its translation faults there,
+    // and making the page writable again would retry it forever.
+    if (((siginfo_t*)info)->si_code != SEGV_ACCERR) {
+      return false;
+    }
+
     // If the mapping wasn't writable, it can't be handled here
     if (!Entry->second.Prot.Writable) {
       return false;
