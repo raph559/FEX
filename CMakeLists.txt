@@ -336,8 +336,24 @@ elseif (NOT MINGW)
 endif()
 
 if (ENABLE_FEX_ALLOCATOR)
-  # The rpmalloc subproject that all FEXCore fextl objects allocate through.
-  add_subdirectory(External/rpmalloc/)
+  # Build rpmalloc with compact 16 MiB spans instead of upstream's 256 MiB spans
+  # (which reserve 512 MiB per thread heap on tight-VA hosts like iOS) while keeping
+  # the External/rpmalloc submodule clean.
+  set(_rpmalloc_compact "${CMAKE_BINARY_DIR}/rpmalloc_compact.c")
+  execute_process(
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/FEXCore/Source/Utils/gen_rpmalloc.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/External/rpmalloc/rpmalloc/rpmalloc.c" "${_rpmalloc_compact}"
+    RESULT_VARIABLE _rp_res)
+  if (NOT _rp_res EQUAL 0)
+    message(FATAL_ERROR "Failed to generate compact rpmalloc.c")
+  endif()
+  add_library(rpmalloc STATIC "${_rpmalloc_compact}")
+  target_include_directories(rpmalloc PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/External/rpmalloc/" PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/External/rpmalloc/rpmalloc/")
+  target_compile_definitions(rpmalloc PRIVATE ENABLE_OVERRIDE=0 ENABLE_DYNAMIC_LINK=0 ENABLE_STATISTICS=0 ENABLE_DECOMMIT=1 ENABLE_ASSERTS=0)
+  if (MINGW)
+    target_compile_definitions(rpmalloc PRIVATE DYNAMIC_TLS_NO_FLS=1)
+  endif()
+  set_target_properties(rpmalloc PROPERTIES C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN TRUE)
 elseif (NOT MINGW)
   message (STATUS
     " FEX allocator is disabled!\n"

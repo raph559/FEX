@@ -24,7 +24,9 @@ GuestToHostMap::GuestToHostMap()
 LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
   : ctx {CTX} {
 
-  TotalCacheSize = ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE + MAX_L1_SIZE;
+  const bool NoL2 = DisableL2Cache();
+  const size_t L2Size = NoL2 ? 0 : (ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE);
+  TotalCacheSize = L2Size + MAX_L1_SIZE;
 
   // Block cache ends up looking like this
   // PageMemoryMap[VirtualMemoryRegion >> 12]
@@ -35,28 +37,34 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
   //       v
   // Pointer to Code
   //
-  // Allocate a region of memory that we can use to back our block pointers
-  // We need one pointer per page of virtual memory
-  // At 64GB of virtual memory this will allocate 128MB of virtual memory space
+  // Allocate a region of memory that we can use to back our block pointers.
+  // Skip the L2 tables completely when L2 lookup is disabled so multi-threaded
+  // processes do not reserve 256 MiB of unused VA per thread.
   PagePointer = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(TotalCacheSize, false, false));
   LOGMAN_THROW_A_FMT(PagePointer != -1ULL, "Failed to allocate PagePointer");
 
   // Disable THP on the Lookup cache.
   FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(PagePointer), TotalCacheSize, FEXCore::Allocator::THPControl::Disable);
 
-  FEXCore::Allocator::VirtualName("FEXMem_Lookup", reinterpret_cast<void*>(PagePointer),
-                                  ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE);
+  if (!NoL2) {
+    FEXCore::Allocator::VirtualName("FEXMem_Lookup", reinterpret_cast<void*>(PagePointer), L2Size);
+  }
   CTX->SyscallHandler->MarkOvercommitRange(PagePointer, TotalCacheSize);
 
-  // Allocate our memory backing our pages
-  // We need 32KB per guest page (One pointer per byte)
-  // XXX: We can drop down to 16KB if we store 4byte offsets from the code base
-  // We currently limit to 128MB of real memory for caching for the total cache size.
-  // Can end up being inefficient if we compile a small number of blocks per page
-  PageMemory = PagePointer + ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8;
+  if (!NoL2) {
+    // Allocate our memory backing our pages
+    // We need 32KB per guest page (One pointer per byte)
+    // XXX: We can drop down to 16KB if we store 4byte offsets from the code base
+    // We currently limit to 128MB of real memory for caching for the total cache size.
+    // Can end up being inefficient if we compile a small number of blocks per page
+    PageMemory = PagePointer + ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8;
+    L1Pointer = PageMemory + CODE_SIZE;
+  } else {
+    PageMemory = 0;
+    L1Pointer = PagePointer;
+  }
 
   // L1 Cache
-  L1Pointer = PageMemory + CODE_SIZE;
   FEXCore::Allocator::VirtualName("FEXMem_Lookup_L1", reinterpret_cast<void*>(L1Pointer), MAX_L1_SIZE);
 
   VirtualMemSize = ctx->Config.VirtualMemSize;
@@ -79,6 +87,9 @@ LookupCache::~LookupCache() {
 }
 
 void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken& lk) {
+  if (DisableL2Cache()) {
+    return;
+  }
   // Clear out the page memory
   // PagePointer and PageMemory are sequential with each other. Clear both at once.
   FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer),

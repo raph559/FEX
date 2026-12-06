@@ -94,12 +94,31 @@ static void* FEX_rp_mmap(size_t size, size_t alignment, size_t* offset, size_t* 
     alignment = 0;
   }
 
-  size_t map_size = AlignUp(size + alignment, global_config.page_size);
-  auto ptr = fex_mmap_hook(0, map_size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+  size_t aligned_size = AlignUp(size, global_config.page_size);
+  size_t map_size = alignment ? AlignUp(aligned_size + alignment, global_config.page_size) : aligned_size;
+  auto raw = fex_mmap_hook(0, map_size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
 
-  if (ptr == MAP_FAILED) {
-    ptr = nullptr;
-  } else {
+  if (raw == MAP_FAILED || raw == nullptr) {
+    fprintf(stderr, "Failed to map VMA region.");
+    return nullptr;
+  }
+
+  void* ptr = raw;
+  if (alignment) {
+    size_t padding = ((uintptr_t)raw & (uintptr_t)(alignment - 1));
+    if (padding) {
+      padding = alignment - padding;
+    }
+    ptr = pointer_offset(raw, padding);
+    if (padding > 0) {
+      fex_munmap_hook(raw, padding);
+    }
+    size_t tail = map_size - padding - aligned_size;
+    if (tail > 0) {
+      fex_munmap_hook(pointer_offset(ptr, aligned_size), tail);
+    }
+  }
+
 #ifndef PR_SET_VMA
 #define PR_SET_VMA 0x53564d41
 #endif
@@ -107,26 +126,13 @@ static void* FEX_rp_mmap(size_t size, size_t alignment, size_t* offset, size_t* 
 #ifndef PR_SET_VMA_ANON_NAME
 #define PR_SET_VMA_ANON_NAME 0
 #endif
-    prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, ptr, map_size, global_config.page_name);
+  prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, ptr, aligned_size, global_config.page_name);
 
-    // Disable HUGEPAGE on allocation from rpmalloc.
-    madvise(ptr, map_size, MADV_NOHUGEPAGE);
-  }
+  // Disable HUGEPAGE on allocation from rpmalloc.
+  madvise(ptr, aligned_size, MADV_NOHUGEPAGE);
 
-  if (ptr == nullptr) {
-    fprintf(stderr, "Failed to map VMA region.");
-    return nullptr;
-  }
-
-  if (alignment) {
-    size_t padding = ((uintptr_t)ptr & (uintptr_t)(alignment - 1));
-    if (padding) {
-      padding = alignment - padding;
-    }
-    ptr = pointer_offset(ptr, padding);
-    *offset = padding;
-  }
-  *mapped_size = map_size;
+  *offset = 0;
+  *mapped_size = aligned_size;
   return ptr;
 }
 
