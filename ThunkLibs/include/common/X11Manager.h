@@ -56,7 +56,8 @@ struct X11Manager {
     std::unique_lock lock(mutex);
     auto [it, inserted] = displays.emplace(GuestDisplay, nullptr);
     if (inserted) {
-      auto host_display = HostXOpenDisplay(GuestXDisplayString(GuestDisplay));
+      // The name lives in guest memory, which may be in the virtual < 4 GiB aperture (Host.h).
+      auto host_display = HostXOpenDisplay(fex_low_to_host_ptr(GuestXDisplayString(GuestDisplay)));
       fprintf(stderr, "Opening host-side X11 display: %p -> %p\n", GuestDisplay, host_display);
       if (!host_display) {
         fprintf(stderr, "ERROR: Could not open X display\n");
