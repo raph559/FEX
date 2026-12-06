@@ -14,6 +14,17 @@ $end_info$
 
 #include "common/Host.h"
 
+template<> inline constexpr bool fex_is_opaque_handle_ptr<VkInstance_T> = true;
+template<> inline constexpr bool fex_is_opaque_handle_ptr<VkPhysicalDevice_T> = true;
+template<> inline constexpr bool fex_is_opaque_handle_ptr<VkDevice_T> = true;
+template<> inline constexpr bool fex_is_opaque_handle_ptr<VkQueue_T> = true;
+template<> inline constexpr bool fex_is_opaque_handle_ptr<VkCommandBuffer_T> = true;
+template<> inline constexpr bool fex_is_opaque_handle_ptr<VkExternalComputeQueueNV_T> = true;
+template<> inline constexpr bool fex_is_opaque_handle_ptr<_XDisplay> = true;
+template<> inline constexpr bool fex_is_opaque_handle_ptr<xcb_connection_t> = true;
+template<> inline constexpr bool fex_is_opaque_handle_ptr<wl_display> = true;
+template<> inline constexpr bool fex_is_opaque_handle_ptr<wl_surface> = true;
+
 #include <cassert>
 #include <cstring>
 #include <mutex>
@@ -31,6 +42,7 @@ struct guest_layout<VkDescriptorDataEXT> {
 #endif
 
 #include "thunkgen_host_libvulkan.inl"
+#include "vk_low4g_repack.inl"
 
 #include <common/X11Manager.h>
 
@@ -127,6 +139,13 @@ static VkBool32 fexfn_impl_libvulkan_vkGetPhysicalDeviceXlibPresentationSupportK
 static VkResult
 FEXFN_IMPL(vkCreateShaderModule)(VkDevice a_0, const VkShaderModuleCreateInfo* a_1, const VkAllocationCallbacks* a_2, VkShaderModule* a_3) {
   (void*&)LDR_PTR(vkCreateShaderModule) = (void*)LDR_PTR(vkGetDeviceProcAddr)(a_0, "vkCreateShaderModule");
+#ifndef IS_32BIT_THUNK
+  if (fex_low_mem_base() && a_1) {
+    vk_low4g::Low4GArena arena;
+    a_1 = vk_low4g::repack_in(a_1, 1, arena);
+    return LDR_PTR(vkCreateShaderModule)(a_0, a_1, nullptr, a_3);
+  }
+#endif
   return LDR_PTR(vkCreateShaderModule)(a_0, a_1, nullptr, a_3);
 }
 
@@ -136,8 +155,13 @@ DummyVkDebugReportCallback(VkDebugReportFlagsEXT, VkDebugReportObjectTypeEXT, ui
 }
 
 static VkResult FEXFN_IMPL(vkCreateInstance)(const VkInstanceCreateInfo* a_0, const VkAllocationCallbacks* a_1, guest_layout<VkInstance*> a_2) {
+#ifndef IS_32BIT_THUNK
+  vk_low4g::Low4GArena arena;
+  const VkInstanceCreateInfo* vk_struct_base = (fex_low_mem_base() && a_0) ? vk_low4g::repack_in(a_0, 1, arena) : a_0;
+#else
   const VkInstanceCreateInfo* vk_struct_base = a_0;
-  for (const VkBaseInStructure* vk_struct = reinterpret_cast<const VkBaseInStructure*>(vk_struct_base); vk_struct->pNext;
+#endif
+  for (const VkBaseInStructure* vk_struct = reinterpret_cast<const VkBaseInStructure*>(vk_struct_base); vk_struct && vk_struct->pNext;
        vk_struct = vk_struct->pNext) {
     // Override guest callbacks used for VK_EXT_debug_report
     if (reinterpret_cast<const VkBaseInStructure*>(vk_struct->pNext)->sType == VK_STRUCTURE_TYPE_DEBUG_REPORT_CREATE_INFO_EXT) {
@@ -159,6 +183,12 @@ static VkResult FEXFN_IMPL(vkCreateInstance)(const VkInstanceCreateInfo* a_0, co
 
 static VkResult FEXFN_IMPL(vkCreateDevice)(VkPhysicalDevice a_0, const VkDeviceCreateInfo* a_1, const VkAllocationCallbacks* a_2,
                                            guest_layout<VkDevice*> a_3) {
+#ifndef IS_32BIT_THUNK
+  vk_low4g::Low4GArena arena;
+  if (fex_low_mem_base() && a_1) {
+    a_1 = vk_low4g::repack_in(a_1, 1, arena);
+  }
+#endif
   VkDevice out;
   auto ret = LDR_PTR(vkCreateDevice)(a_0, a_1, nullptr, &out);
   *a_3.get_pointer() = to_guest(to_host_layout(out));
@@ -182,6 +212,13 @@ static VkResult FEXFN_IMPL(vkCreateDevice)(VkPhysicalDevice a_0, const VkDeviceC
 
 static VkResult FEXFN_IMPL(vkAllocateMemory)(VkDevice a_0, const VkMemoryAllocateInfo* a_1, const VkAllocationCallbacks* a_2, VkDeviceMemory* a_3) {
   (void*&)LDR_PTR(vkAllocateMemory) = (void*)LDR_PTR(vkGetDeviceProcAddr)(a_0, "vkAllocateMemory");
+#ifndef IS_32BIT_THUNK
+  if (fex_low_mem_base() && a_1) {
+    vk_low4g::Low4GArena arena;
+    a_1 = vk_low4g::repack_in(a_1, 1, arena);
+    return LDR_PTR(vkAllocateMemory)(a_0, a_1, nullptr, a_3);
+  }
+#endif
   return LDR_PTR(vkAllocateMemory)(a_0, a_1, nullptr, a_3);
 }
 
@@ -403,7 +440,12 @@ static PFN_vkVoidFunction FEXFN_IMPL(vkGetDeviceProcAddr)(VkDevice a_0, const ch
     return ptr;
   }
 
-  return LDR_PTR(vkGetDeviceProcAddr)(a_0, a_1);
+  auto ret = LDR_PTR(vkGetDeviceProcAddr)(a_0, a_1);
+#ifndef IS_32BIT_THUNK
+  return vk_low4g::wrap_proc_addr(a_1, ret);
+#else
+  return ret;
+#endif
 }
 
 static PFN_vkVoidFunction FEXFN_IMPL(vkGetInstanceProcAddr)(VkInstance a_0, const char* a_1) {
@@ -438,7 +480,12 @@ static PFN_vkVoidFunction FEXFN_IMPL(vkGetInstanceProcAddr)(VkInstance a_0, cons
     return ptr;
   }
 
-  return LDR_PTR(vkGetInstanceProcAddr)(a_0, a_1);
+  auto ret = LDR_PTR(vkGetInstanceProcAddr)(a_0, a_1);
+#ifndef IS_32BIT_THUNK
+  return vk_low4g::wrap_proc_addr(a_1, ret);
+#else
+  return ret;
+#endif
 }
 
 #ifdef IS_32BIT_THUNK
@@ -2352,4 +2399,14 @@ bool fex_custom_repack_exit(guest_layout<VkRenderPassBeginInfo>& into, const hos
 }
 #endif
 
-EXPORTS(libvulkan)
+extern "C" {
+ExportEntry* fexthunks_exports_libvulkan() {
+  if (!fexldr_init_libvulkan()) {
+    return nullptr;
+  }
+#ifndef IS_32BIT_THUNK
+  vk_low4g::wrap_static_loaders();
+#endif
+  return exports;
+}
+}

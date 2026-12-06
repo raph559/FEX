@@ -20,7 +20,13 @@ $end_info$
 #include <GL/glext.h>
 #include <xcb/xcb.h>
 
+#define FEX_THUNK_NO_AUTO_VOID_PTR_TRANSLATE
 #include "common/Host.h"
+
+template<> inline constexpr bool fex_is_opaque_handle_ptr<_XDisplay> = true;
+template<> inline constexpr bool fex_is_opaque_handle_ptr<xcb_connection_t> = true;
+template<> inline constexpr bool fex_is_opaque_handle_ptr<__GLXcontextRec> = true;
+template<> inline constexpr bool fex_is_opaque_handle_ptr<__GLXFBConfigRec> = true;
 #include "common/X11Manager.h"
 
 template<>
@@ -67,6 +73,149 @@ static void fexfn_impl_libGL_GL_SetGuestXDisplayString(uintptr_t GuestTarget, ui
 }
 
 #include "thunkgen_host_libGL.inl"
+
+
+#ifndef IS_32BIT_THUNK
+#include <atomic>
+
+namespace gl_low4g {
+
+static inline const void* buf_ptr(const void* p, GLenum binding_pname) {
+  uintptr_t a = reinterpret_cast<uintptr_t>(p);
+  if (!fex_is_low_addr(a) || !fex_low_mem_base()) return p;
+  GLint bound = 0;
+  fexldr_ptr_libGL_glGetIntegerv(binding_pname, &bound);
+  return bound ? p : reinterpret_cast<const void*>(a + fex_low_mem_base());
+}
+
+static inline void* buf_ptr_mut(void* p, GLenum binding_pname) {
+  return const_cast<void*>(buf_ptr(p, binding_pname));
+}
+
+#define GL_LOW4G_WRAP(name, ret, params, call_args) \
+  static std::atomic<decltype(&name)> s_real_##name {nullptr}; \
+  static ret wrap_##name params { \
+    return s_real_##name.load(std::memory_order_acquire) call_args; \
+  } \
+  static void (*reg_##name(void (*real_fn)()))() { \
+    s_real_##name.store(reinterpret_cast<decltype(&name)>(real_fn), std::memory_order_release); \
+    return reinterpret_cast<void (*)()>(&wrap_##name); \
+  }
+
+GL_LOW4G_WRAP(glBufferData, void, (GLenum t, GLsizeiptr s, const void* d, GLenum u), (t, s, fex_low_to_host_ptr(d), u))
+GL_LOW4G_WRAP(glBufferSubData, void, (GLenum t, GLintptr o, GLsizeiptr s, const void* d), (t, o, s, fex_low_to_host_ptr(d)))
+GL_LOW4G_WRAP(glGetBufferSubData, void, (GLenum t, GLintptr o, GLsizeiptr s, void* d), (t, o, s, fex_low_to_host_ptr(d)))
+GL_LOW4G_WRAP(glNamedBufferData, void, (GLuint b, GLsizeiptr s, const void* d, GLenum u), (b, s, fex_low_to_host_ptr(d), u))
+GL_LOW4G_WRAP(glNamedBufferSubData, void, (GLuint b, GLintptr o, GLsizeiptr s, const void* d), (b, o, s, fex_low_to_host_ptr(d)))
+GL_LOW4G_WRAP(glGetNamedBufferSubData, void, (GLuint b, GLintptr o, GLsizeiptr s, void* d), (b, o, s, fex_low_to_host_ptr(d)))
+GL_LOW4G_WRAP(glBufferStorage, void, (GLenum t, GLsizeiptr s, const void* d, GLbitfield f), (t, s, fex_low_to_host_ptr(d), f))
+GL_LOW4G_WRAP(glNamedBufferStorage, void, (GLuint b, GLsizeiptr s, const void* d, GLbitfield f), (b, s, fex_low_to_host_ptr(d), f))
+GL_LOW4G_WRAP(glClearBufferData, void, (GLenum t, GLenum i, GLenum f, GLenum ty, const void* d), (t, i, f, ty, fex_low_to_host_ptr(d)))
+GL_LOW4G_WRAP(glClearBufferSubData, void, (GLenum t, GLenum i, GLintptr o, GLsizeiptr s, GLenum f, GLenum ty, const void* d), (t, i, o, s, f, ty, fex_low_to_host_ptr(d)))
+GL_LOW4G_WRAP(glTexImage1D, void, (GLenum t, GLint l, GLint i, GLsizei w, GLint b, GLenum f, GLenum ty, const void* p), (t, l, i, w, b, f, ty, buf_ptr(p, GL_PIXEL_UNPACK_BUFFER_BINDING)))
+GL_LOW4G_WRAP(glTexImage2D, void, (GLenum t, GLint l, GLint i, GLsizei w, GLsizei h, GLint b, GLenum f, GLenum ty, const void* p), (t, l, i, w, h, b, f, ty, buf_ptr(p, GL_PIXEL_UNPACK_BUFFER_BINDING)))
+GL_LOW4G_WRAP(glTexImage3D, void, (GLenum t, GLint l, GLint i, GLsizei w, GLsizei h, GLsizei d, GLint b, GLenum f, GLenum ty, const void* p), (t, l, i, w, h, d, b, f, ty, buf_ptr(p, GL_PIXEL_UNPACK_BUFFER_BINDING)))
+GL_LOW4G_WRAP(glTexSubImage1D, void, (GLenum t, GLint l, GLint x, GLsizei w, GLenum f, GLenum ty, const void* p), (t, l, x, w, f, ty, buf_ptr(p, GL_PIXEL_UNPACK_BUFFER_BINDING)))
+GL_LOW4G_WRAP(glTexSubImage2D, void, (GLenum t, GLint l, GLint x, GLint y, GLsizei w, GLsizei h, GLenum f, GLenum ty, const void* p), (t, l, x, y, w, h, f, ty, buf_ptr(p, GL_PIXEL_UNPACK_BUFFER_BINDING)))
+GL_LOW4G_WRAP(glTexSubImage3D, void, (GLenum t, GLint l, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei d, GLenum f, GLenum ty, const void* p), (t, l, x, y, z, w, h, d, f, ty, buf_ptr(p, GL_PIXEL_UNPACK_BUFFER_BINDING)))
+GL_LOW4G_WRAP(glCompressedTexImage2D, void, (GLenum t, GLint l, GLenum i, GLsizei w, GLsizei h, GLint b, GLsizei s, const void* p), (t, l, i, w, h, b, s, buf_ptr(p, GL_PIXEL_UNPACK_BUFFER_BINDING)))
+GL_LOW4G_WRAP(glCompressedTexImage3D, void, (GLenum t, GLint l, GLenum i, GLsizei w, GLsizei h, GLsizei d, GLint b, GLsizei s, const void* p), (t, l, i, w, h, d, b, s, buf_ptr(p, GL_PIXEL_UNPACK_BUFFER_BINDING)))
+GL_LOW4G_WRAP(glCompressedTexSubImage2D, void, (GLenum t, GLint l, GLint x, GLint y, GLsizei w, GLsizei h, GLenum f, GLsizei s, const void* p), (t, l, x, y, w, h, f, s, buf_ptr(p, GL_PIXEL_UNPACK_BUFFER_BINDING)))
+GL_LOW4G_WRAP(glCompressedTexSubImage3D, void, (GLenum t, GLint l, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei d, GLenum f, GLsizei s, const void* p), (t, l, x, y, z, w, h, d, f, s, buf_ptr(p, GL_PIXEL_UNPACK_BUFFER_BINDING)))
+GL_LOW4G_WRAP(glReadPixels, void, (GLint x, GLint y, GLsizei w, GLsizei h, GLenum f, GLenum ty, void* p), (x, y, w, h, f, ty, buf_ptr_mut(p, GL_PIXEL_PACK_BUFFER_BINDING)))
+GL_LOW4G_WRAP(glGetTexImage, void, (GLenum t, GLint l, GLenum f, GLenum ty, void* p), (t, l, f, ty, buf_ptr_mut(p, GL_PIXEL_PACK_BUFFER_BINDING)))
+GL_LOW4G_WRAP(glVertexAttribPointer, void, (GLuint i, GLint s, GLenum ty, GLboolean n, GLsizei st, const void* p), (i, s, ty, n, st, buf_ptr(p, GL_ARRAY_BUFFER_BINDING)))
+GL_LOW4G_WRAP(glVertexAttribIPointer, void, (GLuint i, GLint s, GLenum ty, GLsizei st, const void* p), (i, s, ty, st, buf_ptr(p, GL_ARRAY_BUFFER_BINDING)))
+GL_LOW4G_WRAP(glVertexAttribLPointer, void, (GLuint i, GLint s, GLenum ty, GLsizei st, const void* p), (i, s, ty, st, buf_ptr(p, GL_ARRAY_BUFFER_BINDING)))
+GL_LOW4G_WRAP(glDrawElements, void, (GLenum m, GLsizei c, GLenum ty, const void* p), (m, c, ty, buf_ptr(p, GL_ELEMENT_ARRAY_BUFFER_BINDING)))
+GL_LOW4G_WRAP(glDrawElementsInstanced, void, (GLenum m, GLsizei c, GLenum ty, const void* p, GLsizei ic), (m, c, ty, buf_ptr(p, GL_ELEMENT_ARRAY_BUFFER_BINDING), ic))
+GL_LOW4G_WRAP(glDrawElementsBaseVertex, void, (GLenum m, GLsizei c, GLenum ty, const void* p, GLint bv), (m, c, ty, buf_ptr(p, GL_ELEMENT_ARRAY_BUFFER_BINDING), bv))
+GL_LOW4G_WRAP(glDrawElementsInstancedBaseVertex, void, (GLenum m, GLsizei c, GLenum ty, const void* p, GLsizei ic, GLint bv), (m, c, ty, buf_ptr(p, GL_ELEMENT_ARRAY_BUFFER_BINDING), ic, bv))
+GL_LOW4G_WRAP(glDrawElementsInstancedBaseInstance, void, (GLenum m, GLsizei c, GLenum ty, const void* p, GLsizei ic, GLuint bi), (m, c, ty, buf_ptr(p, GL_ELEMENT_ARRAY_BUFFER_BINDING), ic, bi))
+GL_LOW4G_WRAP(glDrawElementsInstancedBaseVertexBaseInstance, void, (GLenum m, GLsizei c, GLenum ty, const void* p, GLsizei ic, GLint bv, GLuint bi), (m, c, ty, buf_ptr(p, GL_ELEMENT_ARRAY_BUFFER_BINDING), ic, bv, bi))
+GL_LOW4G_WRAP(glDrawRangeElements, void, (GLenum m, GLuint s, GLuint e, GLsizei c, GLenum ty, const void* p), (m, s, e, c, ty, buf_ptr(p, GL_ELEMENT_ARRAY_BUFFER_BINDING)))
+GL_LOW4G_WRAP(glDrawRangeElementsBaseVertex, void, (GLenum m, GLuint s, GLuint e, GLsizei c, GLenum ty, const void* p, GLint bv), (m, s, e, c, ty, buf_ptr(p, GL_ELEMENT_ARRAY_BUFFER_BINDING), bv))
+
+static void (*wrap_proc_addr(std::string_view name, void (*real_fn)()))() {
+  if (!real_fn) return nullptr;
+#define TRY_WRAP(fn) if (name == #fn) return reg_##fn(real_fn);
+  TRY_WRAP(glBufferData)
+  TRY_WRAP(glBufferSubData)
+  TRY_WRAP(glGetBufferSubData)
+  TRY_WRAP(glNamedBufferData)
+  TRY_WRAP(glNamedBufferSubData)
+  TRY_WRAP(glGetNamedBufferSubData)
+  TRY_WRAP(glBufferStorage)
+  TRY_WRAP(glNamedBufferStorage)
+  TRY_WRAP(glClearBufferData)
+  TRY_WRAP(glClearBufferSubData)
+  TRY_WRAP(glTexImage1D)
+  TRY_WRAP(glTexImage2D)
+  TRY_WRAP(glTexImage3D)
+  TRY_WRAP(glTexSubImage1D)
+  TRY_WRAP(glTexSubImage2D)
+  TRY_WRAP(glTexSubImage3D)
+  TRY_WRAP(glCompressedTexImage2D)
+  TRY_WRAP(glCompressedTexImage3D)
+  TRY_WRAP(glCompressedTexSubImage2D)
+  TRY_WRAP(glCompressedTexSubImage3D)
+  TRY_WRAP(glReadPixels)
+  TRY_WRAP(glGetTexImage)
+  TRY_WRAP(glVertexAttribPointer)
+  TRY_WRAP(glVertexAttribIPointer)
+  TRY_WRAP(glVertexAttribLPointer)
+  TRY_WRAP(glDrawElements)
+  TRY_WRAP(glDrawElementsInstanced)
+  TRY_WRAP(glDrawElementsBaseVertex)
+  TRY_WRAP(glDrawElementsInstancedBaseVertex)
+  TRY_WRAP(glDrawElementsInstancedBaseInstance)
+  TRY_WRAP(glDrawElementsInstancedBaseVertexBaseInstance)
+  TRY_WRAP(glDrawRangeElements)
+  TRY_WRAP(glDrawRangeElementsBaseVertex)
+#undef TRY_WRAP
+  return real_fn;
+}
+
+static void wrap_static_loaders() {
+#define WRAP_LDR(fn) if (fexldr_ptr_libGL_##fn) fexldr_ptr_libGL_##fn = reinterpret_cast<decltype(fexldr_ptr_libGL_##fn)>(reg_##fn(reinterpret_cast<void (*)()>(fexldr_ptr_libGL_##fn)));
+  WRAP_LDR(glBufferData)
+  WRAP_LDR(glBufferSubData)
+  WRAP_LDR(glGetBufferSubData)
+  WRAP_LDR(glNamedBufferData)
+  WRAP_LDR(glNamedBufferSubData)
+  WRAP_LDR(glGetNamedBufferSubData)
+  WRAP_LDR(glBufferStorage)
+  WRAP_LDR(glNamedBufferStorage)
+  WRAP_LDR(glClearBufferData)
+  WRAP_LDR(glClearBufferSubData)
+  WRAP_LDR(glTexImage1D)
+  WRAP_LDR(glTexImage2D)
+  WRAP_LDR(glTexImage3D)
+  WRAP_LDR(glTexSubImage1D)
+  WRAP_LDR(glTexSubImage2D)
+  WRAP_LDR(glTexSubImage3D)
+  WRAP_LDR(glCompressedTexImage2D)
+  WRAP_LDR(glCompressedTexImage3D)
+  WRAP_LDR(glCompressedTexSubImage2D)
+  WRAP_LDR(glCompressedTexSubImage3D)
+  WRAP_LDR(glReadPixels)
+  WRAP_LDR(glGetTexImage)
+  WRAP_LDR(glVertexAttribPointer)
+  WRAP_LDR(glVertexAttribIPointer)
+  WRAP_LDR(glVertexAttribLPointer)
+  WRAP_LDR(glDrawElements)
+  WRAP_LDR(glDrawElementsInstanced)
+  WRAP_LDR(glDrawElementsBaseVertex)
+  WRAP_LDR(glDrawElementsInstancedBaseVertex)
+  WRAP_LDR(glDrawElementsInstancedBaseInstance)
+  WRAP_LDR(glDrawElementsInstancedBaseVertexBaseInstance)
+  WRAP_LDR(glDrawRangeElements)
+  WRAP_LDR(glDrawRangeElementsBaseVertex)
+#undef WRAP_LDR
+}
+
+} // namespace gl_low4g
+#endif // !IS_32BIT_THUNK
 
 auto fexfn_impl_libGL_glXGetProcAddress(const GLubyte* name) -> void (*)() {
   using VoidFn = void (*)();
@@ -150,7 +299,12 @@ auto fexfn_impl_libGL_glXGetProcAddress(const GLubyte* name) -> void (*)() {
     return (VoidFn)fexfn_impl_libGL_glXGetSelectedEventSGIX;
 #endif
   }
-  return (VoidFn)glXGetProcAddress((const GLubyte*)name);
+  VoidFn real = (VoidFn)glXGetProcAddress((const GLubyte*)name);
+#ifndef IS_32BIT_THUNK
+  return gl_low4g::wrap_proc_addr(name_sv, real);
+#else
+  return real;
+#endif
 }
 
 // TODO: unsigned int *glXEnumerateVideoDevicesNV (Display *dpy, int screen, int *nelements);
@@ -158,7 +312,14 @@ auto fexfn_impl_libGL_glXGetProcAddress(const GLubyte* name) -> void (*)() {
 
 void fexfn_impl_libGL_glCompileShaderIncludeARB(GLuint a_0, GLsizei Count, guest_layout<const GLchar* const*> a_2, const GLint* a_3) {
 #ifndef IS_32BIT_THUNK
-  auto sources = a_2.force_get_host_pointer();
+  const char* const* sources = a_2.force_get_host_pointer();
+  if (fex_low_mem_base() && sources && Count > 0) {
+    auto repacked = (const char**)alloca(Count * sizeof(const char*));
+    for (GLsizei i = 0; i < Count; ++i) {
+      repacked[i] = fex_low_to_host_ptr(sources[i]);
+    }
+    sources = repacked;
+  }
 #else
   auto sources = (const char**)alloca(Count * sizeof(const char*));
   for (GLsizei i = 0; i < Count; ++i) {
@@ -170,7 +331,14 @@ void fexfn_impl_libGL_glCompileShaderIncludeARB(GLuint a_0, GLsizei Count, guest
 
 GLuint fexfn_impl_libGL_glCreateShaderProgramv(GLuint a_0, GLsizei count, guest_layout<const GLchar* const*> a_2) {
 #ifndef IS_32BIT_THUNK
-  auto sources = a_2.force_get_host_pointer();
+  const char* const* sources = a_2.force_get_host_pointer();
+  if (fex_low_mem_base() && sources && count > 0) {
+    auto repacked = (const char**)alloca(count * sizeof(const char*));
+    for (GLsizei i = 0; i < count; ++i) {
+      repacked[i] = fex_low_to_host_ptr(sources[i]);
+    }
+    sources = repacked;
+  }
 #else
   auto sources = (const char**)alloca(count * sizeof(const char*));
   for (GLsizei i = 0; i < count; ++i) {
@@ -266,7 +434,14 @@ void fexfn_impl_libGL_glGetVertexArrayPointervEXT(GLuint a_0, GLenum a_1, guest_
 
 void fexfn_impl_libGL_glShaderSource(GLuint a_0, GLsizei count, guest_layout<const GLchar* const*> a_2, const GLint* a_3) {
 #ifndef IS_32BIT_THUNK
-  auto sources = a_2.force_get_host_pointer();
+  const char* const* sources = a_2.force_get_host_pointer();
+  if (fex_low_mem_base() && sources && count > 0) {
+    auto repacked = (const char**)alloca(count * sizeof(const char*));
+    for (GLsizei i = 0; i < count; ++i) {
+      repacked[i] = fex_low_to_host_ptr(sources[i]);
+    }
+    sources = repacked;
+  }
 #else
   auto sources = (const char**)alloca(count * sizeof(const char*));
   for (GLsizei i = 0; i < count; ++i) {
@@ -278,7 +453,14 @@ void fexfn_impl_libGL_glShaderSource(GLuint a_0, GLsizei count, guest_layout<con
 
 void fexfn_impl_libGL_glShaderSourceARB(GLuint a_0, GLsizei count, guest_layout<const GLcharARB**> a_2, const GLint* a_3) {
 #ifndef IS_32BIT_THUNK
-  auto sources = a_2.force_get_host_pointer();
+  const char** sources = a_2.force_get_host_pointer();
+  if (fex_low_mem_base() && sources && count > 0) {
+    auto repacked = (const char**)alloca(count * sizeof(const char*));
+    for (GLsizei i = 0; i < count; ++i) {
+      repacked[i] = fex_low_to_host_ptr(sources[i]);
+    }
+    sources = repacked;
+  }
 #else
   auto sources = (const char**)alloca(count * sizeof(const char*));
   for (GLsizei i = 0; i < count; ++i) {
@@ -471,4 +653,14 @@ void fexfn_impl_libGL_glXGetSelectedEventSGIX(Display* Display, GLXDrawable Draw
 }
 #endif
 
-EXPORTS(libGL)
+extern "C" {
+ExportEntry* fexthunks_exports_libGL() {
+  if (!fexldr_init_libGL()) {
+    return nullptr;
+  }
+#ifndef IS_32BIT_THUNK
+  gl_low4g::wrap_static_loaders();
+#endif
+  return exports;
+}
+}

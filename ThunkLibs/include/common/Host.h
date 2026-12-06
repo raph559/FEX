@@ -20,6 +20,59 @@ $end_info$
 // Note these are statically linked into the FEX executable. The linker hence
 // doesn't know about them when linking thunk libraries. This issue is avoided
 // by declaring the functions as weak symbols.
+
+extern "C" __attribute__((weak)) uint64_t fex_get_low_mem_base();
+
+static inline uint64_t fex_low_mem_base() {
+  return fex_get_low_mem_base ? fex_get_low_mem_base() : 0;
+}
+
+static inline bool fex_is_low_addr(uintptr_t addr) {
+  return addr >= 0x10000ULL && (addr >> 32) == 0;
+}
+
+static inline uintptr_t fex_low_to_host_addr(uintptr_t addr) {
+  if (fex_is_low_addr(addr)) {
+    if (uint64_t base = fex_low_mem_base()) {
+      return addr + base;
+    }
+  }
+  return addr;
+}
+
+template<typename T>
+static inline T* fex_low_to_host_ptr(T* ptr) {
+  return reinterpret_cast<T*>(fex_low_to_host_addr(reinterpret_cast<uintptr_t>(ptr)));
+}
+
+static inline uintptr_t fex_host_to_low_addr(uintptr_t addr) {
+  if (uint64_t base = fex_low_mem_base()) {
+    if (addr >= base + 0x10000ULL && addr < base + 0x100000000ULL) {
+      return addr - base;
+    }
+  }
+  return addr;
+}
+
+// Specialize to true for opaque handle pointees (Vulkan dispatchable handles, X11 Display,
+// xcb_connection_t, GLX handles, or void in libGL where void* can carry VBO/EBO/PBO offsets).
+template<typename T>
+inline constexpr bool fex_is_opaque_handle_ptr = false;
+
+#ifdef FEX_THUNK_NO_AUTO_VOID_PTR_TRANSLATE
+template<>
+inline constexpr bool fex_is_opaque_handle_ptr<void> = true;
+#endif
+
+template<typename T>
+static inline uintptr_t fex_translate_guest_ptr(uintptr_t addr) {
+  if constexpr (std::is_function_v<std::remove_cv_t<T>> || fex_is_opaque_handle_ptr<std::remove_cv_t<T>>) {
+    return addr;
+  } else {
+    return fex_low_to_host_addr(addr);
+  }
+}
+
 namespace FEX::HLE {
 struct HostToGuestTrampolinePtr;
 
@@ -166,19 +219,19 @@ struct guest_layout<T*> {
   }
 
   guest_layout<T>* get_pointer() {
-    return reinterpret_cast<guest_layout<T>*>(uintptr_t {data});
+    return reinterpret_cast<guest_layout<T>*>(fex_translate_guest_ptr<T>(uintptr_t {data}));
   }
 
   const guest_layout<T>* get_pointer() const {
-    return reinterpret_cast<const guest_layout<T>*>(uintptr_t {data});
+    return reinterpret_cast<const guest_layout<T>*>(fex_translate_guest_ptr<T>(uintptr_t {data}));
   }
 
   T* force_get_host_pointer() {
-    return reinterpret_cast<T*>(uintptr_t {data});
+    return reinterpret_cast<T*>(fex_translate_guest_ptr<T>(uintptr_t {data}));
   }
 
   const T* force_get_host_pointer() const {
-    return reinterpret_cast<const T*>(uintptr_t {data});
+    return reinterpret_cast<const T*>(fex_translate_guest_ptr<T>(uintptr_t {data}));
   }
 };
 
@@ -200,11 +253,11 @@ struct guest_layout<T* const> {
   }
 
   guest_layout<T>* get_pointer() {
-    return reinterpret_cast<guest_layout<T>*>(uintptr_t {data});
+    return reinterpret_cast<guest_layout<T>*>(fex_translate_guest_ptr<T>(uintptr_t {data}));
   }
 
   const guest_layout<T>* get_pointer() const {
-    return reinterpret_cast<const guest_layout<T>*>(uintptr_t {data});
+    return reinterpret_cast<const guest_layout<T>*>(fex_translate_guest_ptr<T>(uintptr_t {data}));
   }
 };
 
@@ -272,7 +325,7 @@ struct host_layout<T*> {
 
   // Assume underlying data is compatible and just convert the guest-sized pointer to 64-bit
   explicit host_layout(const guest_layout<T*>& from)
-    : data {(T*)(uintptr_t)from.data} {}
+    : data {(T*)fex_translate_guest_ptr<T>(uintptr_t {from.data})} {}
 
   host_layout() = default;
 
@@ -288,7 +341,7 @@ struct host_layout<T*> {
               && sizeof(T) == sizeof(U)
 #endif
                 )
-    : data {(T*)(uintptr_t)from.data} {
+    : data {(T*)fex_translate_guest_ptr<T>(uintptr_t {from.data})} {
   }
 
   // Allow conversion of pointers to 8-bit integer types to "char*".
@@ -297,13 +350,13 @@ struct host_layout<T*> {
   template<typename U>
   explicit host_layout(const guest_layout<U*>& from)
     requires (std::is_same_v<std::remove_cv_t<T>, char> && std::is_integral_v<U> && std::is_convertible_v<T, U> && sizeof(U) == 1)
-    : data {(T*)(uintptr_t)from.data} {}
+    : data {(T*)fex_translate_guest_ptr<T>(uintptr_t {from.data})} {}
 
   // Allow conversion of pointers to 32-bit integer types to "wchar_t*".
   template<typename U>
   explicit host_layout(const guest_layout<U*>& from) requires (
     std::is_same_v<std::remove_cv_t<T>, wchar_t> && std::is_integral_v<U> && std::is_convertible_v<T, U> && sizeof(U) == sizeof(wchar_t))
-    : data {(T*)(uintptr_t)from.data} {}
+    : data {(T*)fex_translate_guest_ptr<T>(uintptr_t {from.data})} {}
 };
 
 template<typename T>
@@ -314,7 +367,7 @@ struct host_layout<T* const> {
 
   // Assume underlying data is compatible and just convert the guest-sized pointer to 64-bit
   explicit host_layout(const guest_layout<T* const>& from)
-    : data {(T*)(uintptr_t)from.data} {}
+    : data {(T*)fex_translate_guest_ptr<T>(uintptr_t {from.data})} {}
 };
 
 // Wrapper around host_layout that repacks from a guest_layout on construction

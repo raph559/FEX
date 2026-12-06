@@ -15,6 +15,7 @@ $end_info$
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Core/Thunks.h>
 #include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/Utils/JITMemory.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/fextl/set.h>
@@ -360,10 +361,10 @@ namespace ThunkFunctions {
       const char* Name;
     };
 
-    auto Args = reinterpret_cast<LoadlibArgs*>(ArgsV);
+    auto Args = FEXCore::JITMemory::LowToHostPtr(reinterpret_cast<LoadlibArgs*>(ArgsV));
     auto ThunkHandler = reinterpret_cast<ThunkHandler_impl*>(FEX::HLE::_SyscallHandler->GetThunkHandler());
 
-    ThunkHandler->LoadLib(Args->Name);
+    ThunkHandler->LoadLib(FEXCore::JITMemory::LowToHostPtr(Args->Name));
   }
 
   void IsLibLoaded(void* ArgsRV) {
@@ -372,12 +373,12 @@ namespace ThunkFunctions {
       bool rv;
     };
 
-    auto& [Name, rv] = *reinterpret_cast<ArgsRV_t*>(ArgsRV);
+    auto& [Name, rv] = *FEXCore::JITMemory::LowToHostPtr(reinterpret_cast<ArgsRV_t*>(ArgsRV));
     auto ThunkHandler = reinterpret_cast<ThunkHandler_impl*>(FEX::HLE::_SyscallHandler->GetThunkHandler());
 
     {
       std::shared_lock lk(ThunkHandler->ThunksMutex);
-      rv = ThunkHandler->Libs.contains(Name);
+      rv = ThunkHandler->Libs.contains(FEXCore::JITMemory::LowToHostPtr(Name));
     }
   }
 
@@ -443,6 +444,11 @@ namespace ThunkFunctions {
     args->rv = (uintptr_t)MakeHostTrampolineForGuestFunction(nullptr, args->GuestTarget, args->GuestUnpacker);
   }
 } // namespace ThunkFunctions
+
+
+extern "C" FEX_DEFAULT_VISIBILITY uint64_t fex_get_low_mem_base() {
+  return FEXCore::JITMemory::LowBase();
+}
 
 FEX_DEFAULT_VISIBILITY void* GetGuestStack() {
   if (!ThreadObject) {
