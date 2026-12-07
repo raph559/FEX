@@ -29,6 +29,7 @@ $end_info$
 #include <algorithm>
 #include <errno.h>
 #include <cstring>
+#include <dirent.h>
 #include <linux/openat2.h>
 #include <fcntl.h>
 #include <filesystem>
@@ -48,6 +49,23 @@ namespace FEX::HLE {
 bool FileManager::RootFSPathExists(const char* Filepath) const {
   LOGMAN_THROW_A_FMT(Filepath && Filepath[0] == '/', "Filepath needs to be absolute");
   return FHU::Filesystem::ExistsAt(RootFSFD, Filepath + 1);
+}
+
+// An absolute path whose first component the top directory of the rootfs does not have cannot be found in the rootfs,
+// so it is not looked up there. Such lookups always fail, cost a host system call each, and come before nearly every
+// access a program makes to its own files (under /home, for one).
+bool FileManager::RootFSMayHave(const char* pathname) const {
+  if (!RootFSTopNamesKnown) {
+    return true;
+  }
+  std::string_view Name {pathname + 1};
+  Name = Name.substr(0, Name.find('/'));
+  if (Name.empty()) {
+    // "//x" is looked up as before.
+    return true;
+  }
+  return std::binary_search(RootFSTopNames.begin(), RootFSTopNames.end(), Name,
+                            [](std::string_view a, std::string_view b) { return a < b; });
 }
 
 void FileManager::LoadThunkDatabase(fextl::unordered_map<fextl::string, ThunkDBObject>& ThunkDB, bool Global) {
@@ -227,6 +245,29 @@ FileManager::FileManager(FEXCore::Context::Context* ctx)
       RootFSFD = AT_FDCWD;
     } else {
       TrackFEXFD(RootFSFD);
+      // Read once: the rootfs is not expected to gain top-level entries while a program runs.
+      int Dir = openat(RootFSFD, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      if (Dir != -1) {
+        alignas(8) char Buffer[4096];
+        for (;;) {
+          long Size = ::syscall(SYS_getdents64, Dir, Buffer, sizeof(Buffer));
+          if (Size <= 0) {
+            RootFSTopNamesKnown = Size == 0;
+            break;
+          }
+          for (long Offset = 0; Offset < Size;) {
+            const auto* Entry = reinterpret_cast<const struct dirent64*>(Buffer + Offset);
+            RootFSTopNames.emplace_back(Entry->d_name);
+            Offset += Entry->d_reclen;
+          }
+        }
+        close(Dir);
+        if (RootFSTopNamesKnown) {
+          std::sort(RootFSTopNames.begin(), RootFSTopNames.end());
+        } else {
+          RootFSTopNames.clear();
+        }
+      }
     }
   }
 
@@ -459,6 +500,9 @@ fextl::string FileManager::GetEmulatedPath(const char* pathname, bool FollowSyml
   if (RootFSPath.empty()) { // If RootFS doesn't exist
     return {};
   }
+  if (!RootFSMayHave(pathname)) {
+    return {};
+  }
 
   fextl::string Path = RootFSPath + pathname;
   if (FollowSymlink) {
@@ -503,6 +547,9 @@ FileManager::GetEmulatedFDPath(int dirfd, const char* pathname, bool FollowSymli
 
   if (RootFSFD == AT_FDCWD) {
     // If RootFS doesn't exist
+    return NoEntry;
+  }
+  if (!RootFSMayHave(pathname)) {
     return NoEntry;
   }
 

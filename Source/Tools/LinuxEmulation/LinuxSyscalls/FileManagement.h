@@ -166,6 +166,7 @@ private:
   bool IsSelfNoFollow(const char* Pathname, int flags) const;
 
   bool RootFSPathExists(const char* Filepath) const;
+  bool RootFSMayHave(const char* pathname) const;
   size_t GetRootFSPrefixLen(const char* pathname, size_t len, bool AliasedOnly) const;
   ssize_t StripRootFSPrefix(char* pathname, ssize_t len, bool leaky) const;
 
@@ -190,6 +191,9 @@ private:
   int RootFSFD {AT_FDCWD};
   int ProcFD {0};
   int64_t RootFSFDInode = 0;
+  // Sorted names in the top directory of the rootfs, when it could be read.
+  fextl::vector<fextl::string> RootFSTopNames;
+  bool RootFSTopNamesKnown {};
   int64_t ProcFDInode = 0;
   int64_t CodeMapInode = 0;
   dev_t ProcFSDev;
