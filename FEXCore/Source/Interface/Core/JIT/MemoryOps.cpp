@@ -2013,6 +2013,12 @@ DEF_OP(MemSet) {
 
   const bool IsAtomic = CTX->IsMemcpyAtomicTSOEnabled();
   const auto Size = IR::OpSizeToSize(Op->Size);
+  // x86 orders a string instruction's accesses against the ones around it as a whole, not one by one (Intel SDM
+  // 8.2.4.1: the stores of a fast-string operation may appear out of order). So under TSO emulation, byte and 64-bit
+  // elements take the wide loops between two full barriers; 16- and 32-bit ones keep the ordered loop, since the wide
+  // loops would not keep those elements single-copy atomic at their alignment.
+  const bool Bulk = !IsAtomic || Size == 1 || Size == 8;
+  const bool Fenced = IsAtomic && Bulk;
   const auto MemReg = GetReg(Op->Addr);
   const auto Value = GetZeroableReg(Op->Value);
   const auto Length = GetReg(Op->Length);
@@ -2116,9 +2122,12 @@ DEF_OP(MemSet) {
     ARMEmitter::ForwardLabel DoneInternal {};
 
     // Early exit if zero count.
+    if (Fenced) {
+      dmb(ARMEmitter::BarrierScope::ISH);
+    }
     (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &DoneInternal);
 
-    if (!IsAtomic) {
+    if (Bulk) {
       if (CTX->HostFeatures.SupportsMOPS) {
         const bool Is8Bit = SubRegSize == ARMEmitter::SubRegSize::i8Bit;
 
@@ -2159,6 +2168,9 @@ DEF_OP(MemSet) {
 
           MakeFinalAddress();
           (void)Bind(&DoneInternal);
+          if (Fenced) {
+            dmb(ARMEmitter::BarrierScope::ISH);
+          }
           return;
         }
       }
@@ -2212,7 +2224,7 @@ DEF_OP(MemSet) {
     }
 
     (void)Bind(&AgainInternal);
-    if (IsAtomic) {
+    if (!Bulk) {
       MemStoreTSO(Value, Size, SizeDirection);
     } else {
       MemStore(Value, Size, SizeDirection);
@@ -2221,6 +2233,9 @@ DEF_OP(MemSet) {
     (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &AgainInternal);
 
     (void)Bind(&DoneInternal);
+    if (Fenced) {
+      dmb(ARMEmitter::BarrierScope::ISH);
+    }
 
     MakeFinalAddress();
   };
@@ -2249,6 +2264,12 @@ DEF_OP(MemCpy) {
 
   const bool IsAtomic = CTX->IsMemcpyAtomicTSOEnabled();
   const auto Size = IR::OpSizeToSize(Op->Size);
+  // x86 orders a string instruction's accesses against the ones around it as a whole, not one by one (Intel SDM
+  // 8.2.4.1: the stores of a fast-string operation may appear out of order). So under TSO emulation, byte and 64-bit
+  // elements take the wide loops between two full barriers; 16- and 32-bit ones keep the ordered loop, since the wide
+  // loops would not keep those elements single-copy atomic at their alignment.
+  const bool Bulk = !IsAtomic || Size == 1 || Size == 8;
+  const bool Fenced = IsAtomic && Bulk;
   const auto MemRegDest = GetReg(Op->Dest);
   const auto MemRegSrc = GetReg(Op->Src);
 
@@ -2416,9 +2437,12 @@ DEF_OP(MemCpy) {
     ARMEmitter::ForwardLabel DoneInternal {};
 
     // Early exit if zero count.
+    if (Fenced) {
+      dmb(ARMEmitter::BarrierScope::ISH);
+    }
     (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &DoneInternal);
 
-    if (!IsAtomic) {
+    if (Bulk) {
       if (CTX->HostFeatures.SupportsMOPS) {
         // In the event we have an overlap (gross), we need to fall back
         // to the non-mops copy handler. Since the overlap check needs to
@@ -2516,7 +2540,7 @@ DEF_OP(MemCpy) {
     }
 
     (void)Bind(&AgainInternal);
-    if (IsAtomic) {
+    if (!Bulk) {
       MemCpyTSO(Size, SizeDirection);
     } else {
       MemCpy(Size, SizeDirection);
@@ -2525,6 +2549,9 @@ DEF_OP(MemCpy) {
     (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &AgainInternal);
 
     (void)Bind(&DoneInternal);
+    if (Fenced) {
+      dmb(ARMEmitter::BarrierScope::ISH);
+    }
 
     // Needs to use temporaries just in case of overwrite
     mov(TMP1, MemRegDest.X());

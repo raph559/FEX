@@ -657,11 +657,9 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_07h(uint32_t Leaf) const {
     const uint32_t SUPPORTS_RDPID = SupportsCPUIndexInTPIDRRO;
 #endif
 
-    // Disable Enhanced REP MOVS when TSO is enabled.
-    // vcruntime140 memmove will use `rep movsb` in this case which completely destroys perf in Hades(appId 1145360)
-    // This is due to LRCPC performance on Cortex being abysmal.
-    // Only enable EnhancedREPMOVS if atomic memcpy tso emulation isn't enabled.
-    const uint32_t SupportsEnhancedREPMOVS = CTX->IsMemcpyAtomicTSOEnabled() == false;
+    // Enhanced REP MOVS is always advertised: with TSO emulation, byte copies and fills run the wide loops between two
+    // barriers (MemCpy and MemSet in JIT/MemoryOps.cpp), so glibc's large copies through `rep movsb` are the fast ones.
+    const uint32_t SupportsEnhancedREPMOVS = 1;
     const uint32_t SupportsVPCLMULQDQ = CTX->HostFeatures.SupportsPMULL_128Bit && SupportsAVX();
     const uint32_t SupportsWFXT = CTX->HostFeatures.SupportsWFXT;
 
