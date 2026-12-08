@@ -585,8 +585,11 @@ DEF_OP(ContextClear) {
   }
 }
 
-void Arm64JITCore::TranslateGuestAddressInPlace(ARMEmitter::Register Reg, ARMEmitter::Register Scratch) {
-  const uint64_t LowBase = FEXCore::JITMemory::LowBase();
+uint64_t Arm64JITCore::EffectiveLowBase() const {
+  return EmitLow4G ? FEXCore::JITMemory::LowBase() : 0;
+}
+
+void Arm64JITCore::TranslateGuestAddressInPlaceWithBase(ARMEmitter::Register Reg, ARMEmitter::Register Scratch, uint64_t LowBase) {
   if (!LowBase) {
     return;
   }
@@ -603,9 +606,17 @@ void Arm64JITCore::TranslateGuestAddressInPlace(ARMEmitter::Register Reg, ARMEmi
   (void)Bind(&HighAddr);
 }
 
+void Arm64JITCore::TranslateGuestAddressInPlace(ARMEmitter::Register Reg, ARMEmitter::Register Scratch) {
+  TranslateGuestAddressInPlaceWithBase(Reg, Scratch, EffectiveLowBase());
+}
+
+void Arm64JITCore::TranslateGuestAddressInPlaceAlways(ARMEmitter::Register Reg, ARMEmitter::Register Scratch) {
+  TranslateGuestAddressInPlaceWithBase(Reg, Scratch, FEXCore::JITMemory::LowBase());
+}
+
 ARMEmitter::Register Arm64JITCore::TranslateGuestAddress(ARMEmitter::Register Addr, ARMEmitter::Register Out,
                                                          ARMEmitter::Register Scratch) {
-  if (!FEXCore::JITMemory::LowBase()) {
+  if (!EffectiveLowBase()) {
     return Addr;
   }
   if (Out != Addr) {
@@ -615,9 +626,21 @@ ARMEmitter::Register Arm64JITCore::TranslateGuestAddress(ARMEmitter::Register Ad
   return Out;
 }
 
+ARMEmitter::Register Arm64JITCore::TranslateGuestAddressAlways(ARMEmitter::Register Addr, ARMEmitter::Register Out,
+                                                               ARMEmitter::Register Scratch) {
+  if (!FEXCore::JITMemory::LowBase()) {
+    return Addr;
+  }
+  if (Out != Addr) {
+    mov(ARMEmitter::Size::i64Bit, Out, Addr);
+  }
+  TranslateGuestAddressInPlaceAlways(Out, Scratch);
+  return Out;
+}
+
 ARMEmitter::Register Arm64JITCore::TranslateGuestAddressImm(ARMEmitter::Register Base, int64_t Imm, ARMEmitter::Register Out,
                                                             ARMEmitter::Register Scratch) {
-  if (!FEXCore::JITMemory::LowBase()) {
+  if (!EffectiveLowBase()) {
     return Base;
   }
   if (Imm == 0) {
@@ -638,7 +661,7 @@ ARMEmitter::Register Arm64JITCore::TranslateGuestAddressImm(ARMEmitter::Register
 
 ARMEmitter::ExtendedMemOperand Arm64JITCore::GenerateMemOperand(
   IR::OpSize AccessSize, ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset, IR::MemOffsetType OffsetType, uint8_t OffsetScale) {
-  if (FEXCore::JITMemory::LowBase()) {
+  if (EffectiveLowBase()) {
     if (Offset.IsInvalid()) {
       mov(ARMEmitter::Size::i64Bit, TMP1, Base);
     } else {
@@ -832,7 +855,7 @@ DEF_OP(LoadMem) {
 
 DEF_OP(LoadMemPair) {
   const auto Op = IROp->C<IR::IROp_LoadMemPair>();
-  const bool HasLow = FEXCore::JITMemory::LowBase() != 0;
+  const bool HasLow = EffectiveLowBase() != 0;
   const auto Addr = HasLow ? TranslateGuestAddressImm(GetReg(Op->Addr), static_cast<int32_t>(Op->Offset), TMP1, TMP2) : GetReg(Op->Addr);
   const auto EffectiveOffset = HasLow ? 0 : Op->Offset;
 
@@ -877,7 +900,7 @@ DEF_OP(LoadMemTSO) {
       bool IsInline = IsInlineConstant(Op->Offset, &Offset);
       LOGMAN_THROW_A_FMT(IsInline, "expected immediate");
     }
-    const bool HasLow = FEXCore::JITMemory::LowBase() != 0;
+    const bool HasLow = EffectiveLowBase() != 0;
     const auto BaseReg = HasLow ? TranslateGuestAddressImm(MemReg, static_cast<int64_t>(Offset), TMP1, TMP2) : MemReg;
     const uint64_t EffOffset = HasLow ? 0 : Offset;
 
@@ -1021,7 +1044,7 @@ DEF_OP(VLoadVectorMasked) {
     } else {
       LOGMAN_MSG_A_FMT("Complex addressing requested and not supported!");
     }
-    TempMemReg = TranslateGuestAddress(TempMemReg, TMP2, TMP3);
+    TempMemReg = TranslateGuestAddressAlways(TempMemReg, TMP2, TMP3);
 
     const uint64_t ElementSizeInBits = IR::OpSizeAsBits(IROp->ElementSize);
     for (size_t i = 0; i < NumElements; ++i) {
@@ -1123,7 +1146,7 @@ DEF_OP(VStoreVectorMasked) {
     } else {
       LOGMAN_MSG_A_FMT("Complex addressing requested and not supported!");
     }
-    TempMemReg = TranslateGuestAddress(TempMemReg, TMP2, TMP3);
+    TempMemReg = TranslateGuestAddressAlways(TempMemReg, TMP2, TMP3);
 
     const uint64_t ElementSizeInBits = IR::OpSizeAsBits(IROp->ElementSize);
     for (size_t i = 0; i < NumElements; ++i) {
@@ -1250,7 +1273,7 @@ void Arm64JITCore::Emulate128BitGather(IR::OpSize Size, IR::OpSize ElementSize, 
     }
 
     // Now that the address is calculated. Do the load.
-    TranslateGuestAddressInPlace(TempMemReg, TMP3);
+    TranslateGuestAddressInPlaceAlways(TempMemReg, TMP3);
     switch (ElementSize) {
     case IR::OpSize::i8Bit: ld1<ARMEmitter::SubRegSize::i8Bit>(ResultReg.Q(), i, TempMemReg); break;
     case IR::OpSize::i16Bit: ld1<ARMEmitter::SubRegSize::i16Bit>(ResultReg.Q(), i, TempMemReg); break;
@@ -1906,7 +1929,7 @@ DEF_OP(LoadMemX87SVEOptPredicate) {
 DEF_OP(StoreMemPair) {
   const auto Op = IROp->C<IR::IROp_StoreMemPair>();
   const auto OpSize = IROp->Size;
-  const bool HasLow = FEXCore::JITMemory::LowBase() != 0;
+  const bool HasLow = EffectiveLowBase() != 0;
   const auto Addr = HasLow ? TranslateGuestAddressImm(GetReg(Op->Addr), static_cast<int32_t>(Op->Offset), TMP1, TMP2) : GetReg(Op->Addr);
   const auto EffectiveOffset = HasLow ? 0 : Op->Offset;
 
@@ -1950,7 +1973,7 @@ DEF_OP(StoreMemTSO) {
       bool IsInline = IsInlineConstant(Op->Offset, &Offset);
       LOGMAN_THROW_A_FMT(IsInline, "expected immediate");
     }
-    const bool HasLow = FEXCore::JITMemory::LowBase() != 0;
+    const bool HasLow = EffectiveLowBase() != 0;
     const auto BaseReg = HasLow ? TranslateGuestAddressImm(MemReg, static_cast<int64_t>(Offset), TMP1, TMP2) : MemReg;
     const uint64_t EffOffset = HasLow ? 0 : Offset;
 
@@ -2048,7 +2071,7 @@ DEF_OP(MemSet) {
     const auto Prefix = GetReg(Op->Prefix);
     add(TMP2, Prefix.X(), MemReg.X());
   }
-  TranslateGuestAddressInPlace(TMP2, TMP3);
+  TranslateGuestAddressInPlaceAlways(TMP2, TMP3);
 
   if (!DirectionIsInline) {
     // Backward or forwards implementation depends on flag
@@ -2298,8 +2321,8 @@ DEF_OP(MemCpy) {
   mov(TMP1, Length.X());
   mov(TMP2, MemRegDest.X());
   mov(TMP3, MemRegSrc.X());
-  TranslateGuestAddressInPlace(TMP2, TMP4);
-  TranslateGuestAddressInPlace(TMP3, TMP4);
+  TranslateGuestAddressInPlaceAlways(TMP2, TMP4);
+  TranslateGuestAddressInPlaceAlways(TMP3, TMP4);
 
   // TMP1 = Length
   // TMP2 = Dest
@@ -2586,7 +2609,7 @@ DEF_OP(CacheLineClear) {
 
   auto Op = IROp->C<IR::IROp_CacheLineClear>();
 
-  auto MemReg = TranslateGuestAddress(GetReg(Op->Addr), TMP2, TMP3);
+  auto MemReg = TranslateGuestAddressAlways(GetReg(Op->Addr), TMP2, TMP3);
 
   // Clear dcache only
   // icache doesn't matter here since the guest application shouldn't be calling clflush on JIT code.
@@ -2616,7 +2639,7 @@ DEF_OP(CacheLineClean) {
 
   auto Op = IROp->C<IR::IROp_CacheLineClean>();
 
-  auto MemReg = TranslateGuestAddress(GetReg(Op->Addr), TMP2, TMP3);
+  auto MemReg = TranslateGuestAddressAlways(GetReg(Op->Addr), TMP2, TMP3);
 
   // Clean dcache only
   // check host cacheline size again x86_64 size to ensure at least 64 bytes are cleaned
@@ -2635,7 +2658,7 @@ DEF_OP(CacheLineClean) {
 DEF_OP(CacheLineZero) {
   auto Op = IROp->C<IR::IROp_CacheLineZero>();
 
-  auto MemReg = TranslateGuestAddress(GetReg(Op->Addr), TMP2, TMP3);
+  auto MemReg = TranslateGuestAddressAlways(GetReg(Op->Addr), TMP2, TMP3);
 
   if (CTX->HostFeatures.SupportsCLZERO) {
     // We can use this instruction directly
@@ -2700,7 +2723,7 @@ DEF_OP(VStoreNonTemporal) {
   const auto Is128Bit = OpSize == IR::OpSize::i128Bit;
 
   const auto Value = GetVReg(Op->Value);
-  const bool HasLow = FEXCore::JITMemory::LowBase() != 0;
+  const bool HasLow = EffectiveLowBase() != 0;
   const auto MemReg = HasLow ? TranslateGuestAddressImm(GetReg(Op->Addr), static_cast<int32_t>(Op->Offset), TMP1, TMP2) : GetReg(Op->Addr);
   const auto Offset = HasLow ? 0 : Op->Offset;
 
@@ -2728,7 +2751,7 @@ DEF_OP(VStoreNonTemporalPair) {
   const auto ValueLow = GetVReg(Op->ValueLow);
   const auto ValueHigh = GetVReg(Op->ValueHigh);
 
-  const bool HasLow = FEXCore::JITMemory::LowBase() != 0;
+  const bool HasLow = EffectiveLowBase() != 0;
   const auto MemReg = HasLow ? TranslateGuestAddressImm(GetReg(Op->Addr), static_cast<int32_t>(Op->Offset), TMP1, TMP2) : GetReg(Op->Addr);
   const auto Offset = HasLow ? 0 : Op->Offset;
 
@@ -2744,7 +2767,7 @@ DEF_OP(VLoadNonTemporal) {
   const auto Is128Bit = OpSize == IR::OpSize::i128Bit;
 
   const auto Dst = GetVReg(Node);
-  const bool HasLow = FEXCore::JITMemory::LowBase() != 0;
+  const bool HasLow = EffectiveLowBase() != 0;
   const auto MemReg = HasLow ? TranslateGuestAddressImm(GetReg(Op->Addr), static_cast<int32_t>(Op->Offset), TMP1, TMP2) : GetReg(Op->Addr);
   const auto Offset = HasLow ? 0 : Op->Offset;
 

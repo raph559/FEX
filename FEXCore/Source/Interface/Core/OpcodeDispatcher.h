@@ -277,6 +277,36 @@ public:
     return CanHaveSideEffects;
   }
 
+  // Instructions that can mutate architectural state or perform multiple distinct memory
+  // accesses in one guest instruction must not speculatively omit < 4 GiB translation.
+  static bool NeedsLow4GForOp(const FEXCore::X86Tables::X86InstInfo* TableInfo, FEXCore::X86Tables::DecodedOp Op) {
+    if (!TableInfo) {
+      return false;
+    }
+    auto Fn = TableInfo->OpcodeDispatcher.OpDispatch;
+    if ((Fn == &OpDispatchBuilder::POPOp && !Op->Dest.IsGPR()) ||
+        Fn == &OpDispatchBuilder::POPAOp ||
+        Fn == &OpDispatchBuilder::PUSHAOp ||
+        Fn == &OpDispatchBuilder::EnterOp ||
+        Fn == &OpDispatchBuilder::CMPSOp ||
+        Fn == &OpDispatchBuilder::SCASOp ||
+        Fn == &OpDispatchBuilder::LODSOp) {
+      return true;
+    }
+    if (TableInfo->Name) {
+      if (strncmp(TableInfo->Name, "VGATHER", 7) == 0 ||
+          strncmp(TableInfo->Name, "VPGATHER", 8) == 0 ||
+          strncmp(TableInfo->Name, "FXRSTOR", 7) == 0 ||
+          strncmp(TableInfo->Name, "XRSTOR", 6) == 0 ||
+          strncmp(TableInfo->Name, "MASKMOV", 7) == 0 ||
+          strncmp(TableInfo->Name, "VMASKMOV", 8) == 0 ||
+          strncmp(TableInfo->Name, "VPMASKMOV", 9) == 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   template<typename F>
   void ForeachDirection(F&& Routine) {
     // Otherwise, prepare to branch.

@@ -147,8 +147,10 @@ namespace CPU {
 
       // If this block represents a single guest instruction.
       bool SingleInst;
+      // If this block speculatively omitted < 4 GiB LowBase checks.
+      bool SpeculativeNoLow4G;
 
-      uint8_t _Pad[3];
+      uint8_t _Pad[2];
     };
 
     /**
@@ -172,7 +174,8 @@ namespace CPU {
     [[nodiscard]]
     virtual CompiledCode CompileCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
                                      FEXCore::Core::DebugData* DebugData, bool CheckTF,
-                                     BeforeCommitFn BeforeCommit = nullptr, void* BeforeCommitCtx = nullptr) = 0;
+                                     BeforeCommitFn BeforeCommit = nullptr, void* BeforeCommitCtx = nullptr,
+                                     bool SpeculativeNoLow4G = false) = 0;
 
     virtual fextl::vector<FEXCore::CPU::Relocation> TakeRelocations(uint64_t GuestBaseAddress) = 0;
 

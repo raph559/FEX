@@ -22,7 +22,7 @@ DEF_OP(CASPair) {
   auto Desired0 = GetReg(Op->DesiredLo);
   auto Desired1 = GetReg(Op->DesiredHi);
   auto MemSrc = GetReg(Op->Addr);
-  const bool HasLow = FEXCore::JITMemory::LowBase() != 0;
+  const bool HasLow = EffectiveLowBase() != 0;
   ARMEmitter::Register SavedAddrReg = ARMEmitter::Reg::r4;
   if (HasLow) {
     constexpr ARMEmitter::Register Candidates[] = {

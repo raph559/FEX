@@ -109,7 +109,22 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
   ///< Data pointer for exclusive use by the frontend
   void* FrontendPtr;
 
-  static constexpr size_t CALLRET_STACK_SIZE {0x400000};
+  static constexpr size_t CALLRET_STACK_SIZE {0x10000};
+
+  // Clear every populated return-stack entry in user space without madvise/page-fault churn.
+  static inline void ClearCallRetStack(void* Base) {
+    if (!Base) {
+      return;
+    }
+    auto* Entries = reinterpret_cast<uint64_t*>(Base);
+    constexpr size_t Count = CALLRET_STACK_SIZE / (2 * sizeof(uint64_t));
+    for (size_t i = 0; i < Count; ++i) {
+      if (__atomic_load_n(&Entries[i * 2], __ATOMIC_RELAXED) != 0) {
+        __atomic_store_n(&Entries[i * 2], 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&Entries[i * 2 + 1], 0ULL, __ATOMIC_RELAXED);
+      }
+    }
+  }
 
   // The low address of the call-ret stack allocation (not including guard pages)
   void* CallRetStackBase {};

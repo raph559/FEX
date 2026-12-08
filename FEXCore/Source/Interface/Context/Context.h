@@ -145,7 +145,10 @@ public:
 
   bool IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size) override;
   bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread) override;
+  bool IsCurrentBlockSpeculativeNoLow4G(FEXCore::Core::InternalThreadState* Thread) override;
   uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) override;
+  bool NeedsLow4G(uint64_t RIP) const override;
+  bool MarkLow4GPage(uint64_t RIP) override;
 
   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) override;
@@ -223,6 +226,9 @@ public:
   void ReleaseSleepersCodeBuffers(const fextl::vector<FEXCore::Core::InternalThreadState*>& Threads) override;
   // A thread left an old code buffer that others still hold: the next compile checks whether only sleepers do.
   std::atomic<bool> OldCodeBufferHeld {false};
+  static constexpr size_t LOW4G_SET_SIZE = 4096;
+  std::array<std::atomic<uint64_t>, LOW4G_SET_SIZE> Low4GPages {};
+  std::atomic<bool> AllLow4G {false};
   FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() override {
     return CodeInvalidationMutex;
   }
@@ -439,6 +445,7 @@ public:
     uint64_t StartAddr;
     uint64_t Length;
     bool NeedsAddGuestCodeRanges;
+    bool SpeculativeNoLow4G;
   };
   [[nodiscard]]
   GenerateIRResult GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, bool ExtendedDebugInfo, uint64_t MaxInst);

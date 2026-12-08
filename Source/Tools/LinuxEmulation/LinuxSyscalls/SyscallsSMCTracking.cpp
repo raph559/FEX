@@ -82,6 +82,34 @@ bool SyscallHandler::HandleSegfault(FEXCore::Core::InternalThreadState* Thread, 
     // writable guest mapping: host code given a guest address below 4 GiB without its translation faults there,
     // and making the page writable again would retry it forever.
     if (((siginfo_t*)info)->si_code != SEGV_ACCERR) {
+      // A 64-bit block at >= 4 GiB that speculatively omitted < 4 GiB translation traps with
+      // SEGV_MAPERR when it touches a mapped < 4 GiB guest page. Mark its page(s), invalidate,
+      // and re-enter through the dispatcher so the block recompiles with LowBase translation.
+      auto CTX = Thread->CTX;
+      const uint64_t HostPC = ArchHelpers::Context::GetPc(ucontext);
+      if (FEXCore::JITMemory::LowBase() != 0 &&
+          ((siginfo_t*)info)->si_code == SEGV_MAPERR &&
+          FaultAddress >= 0x10000 && FaultAddress < (1ULL << 32) &&
+          CTX->IsAddressInCodeBuffer(Thread, HostPC) &&
+          CTX->IsCurrentBlockSpeculativeNoLow4G(Thread)) {
+        const uint64_t BlockEntryRIP = CTX->GetGuestBlockEntry(Thread);
+        const uint64_t FaultRIP = CTX->RestoreRIPFromHostPC(Thread, HostPC);
+        const uint64_t EntryPage = BlockEntryRIP & FEXCore::Utils::FEX_PAGE_MASK;
+        const uint64_t FaultPage = FaultRIP & FEXCore::Utils::FEX_PAGE_MASK;
+        if (EntryPage) {
+          CTX->MarkLow4GPage(EntryPage);
+          _SyscallHandler->TM.InvalidateGuestCodeRange(Thread, EntryPage, FEXCore::Utils::FEX_PAGE_SIZE);
+        }
+        if (FaultPage && FaultPage != EntryPage) {
+          CTX->MarkLow4GPage(FaultPage);
+          _SyscallHandler->TM.InvalidateGuestCodeRange(Thread, FaultPage, FEXCore::Utils::FEX_PAGE_SIZE);
+        }
+        ThreadObject->SignalInfo.Delegator->SpillSRA(Thread, ucontext, Thread->CurrentFrame->InSyscallInfo & 0xFFFF);
+        const auto& Config = ThreadObject->SignalInfo.Delegator->GetConfig();
+        ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
+        ArchHelpers::Context::SetArmReg(ucontext, 1, 0);
+        return true;
+      }
       return false;
     }
 

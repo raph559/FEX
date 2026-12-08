@@ -53,7 +53,8 @@ public:
   [[nodiscard]]
   CPUBackend::CompiledCode CompileCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
                                        FEXCore::Core::DebugData* DebugData, bool CheckTF,
-                                       BeforeCommitFn BeforeCommit = nullptr, void* BeforeCommitCtx = nullptr) override;
+                                       BeforeCommitFn BeforeCommit = nullptr, void* BeforeCommitCtx = nullptr,
+                                       bool SpeculativeNoLow4G = false) override;
 
   void ClearCache() override;
 
@@ -80,6 +81,7 @@ private:
   // In the rare case when those assumptions are broken, FEX needs to safely restart the JIT.
   RestartOptions RestartControl {};
   bool RequiresFarARM64Jumps {};
+  bool EmitLow4G {};
   // Default to 6 instructions per SSA node.
   uint32_t SSANodeMultiplier {24};
 
@@ -316,9 +318,15 @@ private:
     return IsFPR(IR::PhysicalRegister(Wrap).AsRegClass());
   }
 
+  [[nodiscard]]
+  uint64_t EffectiveLowBase() const;
+  void TranslateGuestAddressInPlaceWithBase(ARMEmitter::Register Reg, ARMEmitter::Register Scratch, uint64_t LowBase);
   void TranslateGuestAddressInPlace(ARMEmitter::Register Reg, ARMEmitter::Register Scratch);
+  void TranslateGuestAddressInPlaceAlways(ARMEmitter::Register Reg, ARMEmitter::Register Scratch);
   [[nodiscard]]
   ARMEmitter::Register TranslateGuestAddress(ARMEmitter::Register Addr, ARMEmitter::Register Out, ARMEmitter::Register Scratch);
+  [[nodiscard]]
+  ARMEmitter::Register TranslateGuestAddressAlways(ARMEmitter::Register Addr, ARMEmitter::Register Out, ARMEmitter::Register Scratch);
   [[nodiscard]]
   ARMEmitter::Register TranslateGuestAddressImm(ARMEmitter::Register Base, int64_t Imm, ARMEmitter::Register Out,
                                                 ARMEmitter::Register Scratch);

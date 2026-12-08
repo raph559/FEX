@@ -135,9 +135,54 @@ bool ContextImpl::IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* T
   return InlineTail && InlineTail->SingleInst;
 }
 
+bool ContextImpl::IsCurrentBlockSpeculativeNoLow4G(FEXCore::Core::InternalThreadState* Thread) {
+  if (!Config.Is64BitMode) {
+    return false;
+  }
+  auto [_, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
+  return InlineTail && InlineTail->SpeculativeNoLow4G;
+}
+
 uint64_t ContextImpl::GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) {
   auto [_, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
   return InlineTail ? InlineTail->RIP : 0;
+}
+
+bool ContextImpl::NeedsLow4G(uint64_t RIP) const {
+  if (AllLow4G.load(std::memory_order_relaxed)) {
+    return true;
+  }
+  const uint64_t Key = (RIP & FEXCore::Utils::FEX_PAGE_MASK) | 1ULL;
+  const size_t Start = static_cast<size_t>(((Key >> 12) * 0x9e3779b97f4a7c15ULL) >> 52) & (LOW4G_SET_SIZE - 1);
+  for (size_t i = 0; i < 32; ++i) {
+    const uint64_t Val = Low4GPages[(Start + i) & (LOW4G_SET_SIZE - 1)].load(std::memory_order_acquire);
+    if (Val == Key) {
+      return true;
+    }
+    if (Val == 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ContextImpl::MarkLow4GPage(uint64_t RIP) {
+  if (AllLow4G.load(std::memory_order_relaxed)) {
+    return false;
+  }
+  const uint64_t Key = (RIP & FEXCore::Utils::FEX_PAGE_MASK) | 1ULL;
+  const size_t Start = static_cast<size_t>(((Key >> 12) * 0x9e3779b97f4a7c15ULL) >> 52) & (LOW4G_SET_SIZE - 1);
+  for (size_t i = 0; i < 32; ++i) {
+    auto& Slot = Low4GPages[(Start + i) & (LOW4G_SET_SIZE - 1)];
+    uint64_t Expected = 0;
+    if (Slot.compare_exchange_strong(Expected, Key, std::memory_order_release, std::memory_order_acquire)) {
+      return true;
+    }
+    if (Expected == Key) {
+      return false;
+    }
+  }
+  return !AllLow4G.exchange(true, std::memory_order_release);
 }
 
 uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
@@ -515,7 +560,7 @@ void ContextImpl::ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, boo
     auto lk = Thread->LookupCache->AcquireWriteLock();
     Thread->LookupCache->ClearCache(lk);
   }
-  Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+  FEXCore::Core::InternalThreadState::ClearCallRetStack(Thread->CallRetStackBase);
 }
 
 static void IRDumper(FEXCore::Core::InternalThreadState* Thread, IR::IREmitter* IREmitter, uint64_t GuestRIP) {
@@ -540,6 +585,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
   uint64_t TotalInstructionsLength {0};
 
   bool HasCustomIR {};
+  bool SpeculativeNoLow4G {false};
 
   if (HasCustomIRHandlers.load(std::memory_order_relaxed)) {
     std::shared_lock lk(CustomIRMutex);
@@ -563,6 +609,17 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
     auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
     auto CodeBlocks = &BlockInfo->Blocks;
+
+    SpeculativeNoLow4G = Config.Is64BitMode && BlockInfo->Is64BitMode && MaxInst != 1 &&
+                         FEXCore::JITMemory::LowBase() != 0 && GuestRIP >= (1ULL << 32) && !NeedsLow4G(GuestRIP);
+    if (SpeculativeNoLow4G) {
+      for (auto CodePage : BlockInfo->CodePages) {
+        if (CodePage < (1ULL << 32) || NeedsLow4G(CodePage)) {
+          SpeculativeNoLow4G = false;
+          break;
+        }
+      }
+    }
 
     Thread->OpDispatcher->BeginFunction(GuestRIP, CodeBlocks, BlockInfo->TotalInstructionCount, BlockInfo->Is64BitMode,
                                         AreMonoHacksActive() && MonoBackpatcherBlock.load(std::memory_order_relaxed) == GuestRIP);
@@ -651,9 +708,15 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         // It is potentially correctness bearing in that sense, but that is a
         // side effect here and (if that behaviour is required) we should handle
         // that more explicitly later.
-        Thread->OpDispatcher->FlushRegisterCache(true);
+        const bool HasSideEffects = ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo);
+        if (SpeculativeNoLow4G && Thread->OpDispatcher->NeedsLow4GForOp(TableInfo, DecodedInfo)) {
+          SpeculativeNoLow4G = false;
+        }
+        // Speculative blocks may fault and recompile from any memory-accessing instruction:
+        // flush canonical CF polarity and non-SRA cached state before side-effecting ops.
+        Thread->OpDispatcher->FlushRegisterCache(!(SpeculativeNoLow4G && HasSideEffects));
 
-        if (ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
+        if (HasSideEffects) {
           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
         }
 
@@ -744,7 +807,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         if (HadDispatchError && TotalInstructions == 0) {
           // Couldn't handle any instruction in op dispatcher
           Thread->OpDispatcher->DelayedDisownBuffer();
-          return {std::nullopt, 0, 0, 0, 0};
+          return {std::nullopt, 0, 0, 0, 0, false, false};
         }
 
         if (NeedsBlockEnd) {
@@ -788,13 +851,19 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
     IRDumper(Thread, IREmitter, GuestRIP);
   }
 
+  auto View = IREmitter->ViewIR();
+  if (View.GetHeader()->HasX87) {
+    SpeculativeNoLow4G = false;
+  }
+
   return {
-    .IRView = IREmitter->ViewIR(),
+    .IRView = View,
     .TotalInstructions = TotalInstructions,
     .TotalInstructionsLength = TotalInstructionsLength,
     .StartAddr = Thread->FrontendDecoder->DecodedMinAddress,
     .Length = Thread->FrontendDecoder->DecodedMaxAddress - Thread->FrontendDecoder->DecodedMinAddress,
     .NeedsAddGuestCodeRanges = !HasCustomIR,
+    .SpeculativeNoLow4G = SpeculativeNoLow4G,
   };
 }
 
@@ -864,7 +933,7 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
           Unlocked->InvalLock->lock();
           Unlocked->Invalidated = true;
           Thread->OpDispatcher->DelayedDisownBuffer();
-          return GenerateIRResult {{}, 0, 0, 0, 0, false};
+          return GenerateIRResult {{}, 0, 0, 0, 0, false, false};
         }
         return Result;
       }
@@ -886,7 +955,7 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
     }
   };
 
-  auto [IRView, TotalInstructions, TotalInstructionsLength, StartAddr, Length, NeedsAddGuestCodeRanges] = GenerateProtectedIR();
+  auto [IRView, TotalInstructions, TotalInstructionsLength, StartAddr, Length, NeedsAddGuestCodeRanges, SpeculativeNoLow4G] = GenerateProtectedIR();
   if (!IRView) {
     // OpDispatcher IR already released in this case.
     if (ReleaseInvalLock && !Unlocked->InvalLock->owns_lock()) {
@@ -948,7 +1017,7 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   }
 
   auto CompiledCode = Thread->CPUBackend->CompileCode(GuestRIP, Length, TotalInstructions == 1, &*IRView, DebugData.get(), TFSet,
-                                                      BeforeCommit, ReleaseInvalLock ? &Ctx : nullptr);
+                                                      BeforeCommit, ReleaseInvalLock ? &Ctx : nullptr, SpeculativeNoLow4G);
 
   // Release the IR
   Thread->OpDispatcher->DelayedDisownBuffer();
@@ -1033,7 +1102,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
 
     // Dropped after a write to its page but compiled from the same bytes as are there now: used again. Its pages are
     // write-protected again first, so a write from here on faults (and waits for CodeInvalidationMutex, held shared).
-    if (MaxInst != 1 && Config.SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK) {
+    if (MaxInst != 1 && Config.SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK && !NeedsLow4G(GuestRIP)) {
       if (auto Retired = Thread->LookupCache->TakeRetired(GuestRIP)) {
         const fextl::set<uint64_t> Entry {GuestRIP};
         for (auto CodePage : Retired->CodePages) {
@@ -1245,8 +1314,7 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
   if (Thread->LookupCache->InvalidateCacheRange(Start, Length)) {
     FEXCORE_PROFILE_SCOPED("InvalidateCallRet");
 
-    // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
-    Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+    FEXCore::Core::InternalThreadState::ClearCallRetStack(Thread->CallRetStackBase);
   }
 }
 
@@ -1312,7 +1380,7 @@ void ContextImpl::ReleaseSleepersCodeBuffers(const fextl::vector<FEXCore::Core::
 
     // Nor on its return stack.
     for (auto Thread : Sleepers) {
-      Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+      FEXCore::Core::InternalThreadState::ClearCallRetStack(Thread->CallRetStackBase);
     }
     Buffer->ReleaseMemory();
   }

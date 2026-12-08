@@ -843,7 +843,8 @@ void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool C
 
 CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
                                                    FEXCore::Core::DebugData* DebugData, bool CheckTF,
-                                                   BeforeCommitFn BeforeCommit, void* BeforeCommitCtx) {
+                                                   BeforeCommitFn BeforeCommit, void* BeforeCommitCtx,
+                                                   bool SpeculativeNoLow4G) {
   FEXCORE_PROFILE_SCOPED("Arm64::CompileCode");
 
   const auto PrevNumAllocations = Relocations.size();
@@ -852,6 +853,9 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
   this->DebugData = DebugData;
   this->IR = IR;
   RequiresFarARM64Jumps = false;
+  const uint64_t RealLowBase = FEXCore::JITMemory::LowBase();
+  const bool EffectiveSpeculativeNoLow4G = SpeculativeNoLow4G && RealLowBase != 0 && !SingleInst && !IR->GetHeader()->HasX87;
+  EmitLow4G = RealLowBase != 0 && !EffectiveSpeculativeNoLow4G;
   SSANodeMultiplier = 24;
 
   // Prepare restart via long jump in case branch encoding fails.
@@ -1043,6 +1047,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
     .GuestSize = Size,
     .SpinLockFutex = 0,
     .SingleInst = SingleInst,
+    .SpeculativeNoLow4G = EffectiveSpeculativeNoLow4G,
   };
 
   // Entries that live after the JITCodeTail.
@@ -1118,7 +1123,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
       LOGMAN_THROW_A_FMT(CurrentCodeBuffer->LookupCache.get() == ThreadState->LookupCache->Shared, "INVARIANT VIOLATED: SharedLookupCache "
                                                                                                    "doesn't match up!\n");
       if (auto Prev = CheckCodeBufferUpdate()) {
-        Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+        FEXCore::Core::InternalThreadState::ClearCallRetStack(ThreadState->CallRetStackBase);
         auto lk = ThreadState->LookupCache->AcquireWriteLock();
         ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
         if (Prev.use_count() > 1) {

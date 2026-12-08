@@ -475,7 +475,7 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
 
         if (i == 1) {
           if (tail->RIP >= Section.BeginVA && tail->RIP < Section.EndVA) {
-            auto [IRView, TotalInstructions, TotalInstructionsLength, StartAddr, Length, _] =
+            auto [IRView, TotalInstructions, TotalInstructionsLength, StartAddr, Length, _, _2] =
               ValidationCTX->GenerateIR(ValidationThread.get(), tail->RIP, false, FEXCore::Config::Get_MAXINST());
             fextl::stringstream ss;
             FEXCore::IR::Dump(&ss, &*IRView);
