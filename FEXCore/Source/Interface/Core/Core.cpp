@@ -971,6 +971,24 @@ static uint64_t HashBlockSource(const fextl::vector<std::pair<uint64_t, uint64_t
   return Hash;
 }
 
+// The RIP and source hash of the last block compiled in each slot, to count compiles of a RIP compiled before
+// (CompilerStats::Recompiled). A collision only loses a count.
+static struct {
+  std::atomic<uint64_t> RIP, Hash;
+} LastCompiled[1 << 16];
+
+static void CountCompile(uint64_t GuestRIP, uint64_t Hash, bool Hashed) {
+  auto& Slot = LastCompiled[(GuestRIP ^ (GuestRIP >> 16)) & ((1 << 16) - 1)];
+  if (Slot.RIP.load(std::memory_order_relaxed) == GuestRIP) {
+    JITMemory::Stats.Recompiled.fetch_add(1, std::memory_order_relaxed);
+    if (Hashed && Slot.Hash.load(std::memory_order_relaxed) == Hash) {
+      JITMemory::Stats.RecompiledSame.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  Slot.RIP.store(GuestRIP, std::memory_order_relaxed);
+  Slot.Hash.store(Hashed ? Hash : 0, std::memory_order_relaxed);
+}
+
 uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
   if constexpr (BLOCK_DEBUGGING) {
     // Block debugging logic is hand-written and needs to be handled with care.
@@ -1132,7 +1150,10 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
         }
       }
       const auto Hash = HashBlockSource(Ranges);
+      CountCompile(GuestRIP, Hash, true);
       Source = fextl::make_shared<const GuestToHostMap::BlockSource>(GuestToHostMap::BlockSource {std::move(Ranges), Hash});
+    } else {
+      CountCompile(GuestRIP, 0, false);
     }
     CodePages.reserve(BlockInfo->CodePages.size());
     CodePages.insert(CodePages.end(), BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
