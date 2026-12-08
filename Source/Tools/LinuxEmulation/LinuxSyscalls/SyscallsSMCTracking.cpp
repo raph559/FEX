@@ -253,6 +253,27 @@ SyscallHandler::LookupExecutableFileSection(FEXCore::Core::InternalThreadState* 
   return BuildSectionInfo(*Entry.Resource, MappingBaseAddr, Entry.Length);
 }
 
+void SyscallHandler::DescribeGuestAddress(uint64_t GuestAddr, char* Out, size_t Size) {
+  Out[0] = 0;
+  // Called from a signal handler: a thread that faulted while holding the lock gets no name rather than a deadlock.
+  if (!VMATracking.Mutex.try_lock_shared()) {
+    return;
+  }
+  auto EntryIt = VMATracking.FindVMAEntry(GuestAddr);
+  if (EntryIt != VMATracking.VMAs.end() && EntryIt->second.Resource && EntryIt->second.Resource->FirstVMA &&
+      !EntryIt->second.Resource->Filename.empty()) {
+    const auto* Resource = EntryIt->second.Resource;
+    std::string_view Name {Resource->Filename};
+    if (auto Slash = Name.rfind('/'); Slash != std::string_view::npos) {
+      Name.remove_prefix(Slash + 1);
+    }
+    const uint64_t LoadBase = Resource->FirstVMA->Base - Resource->FirstVMA->Offset;
+    snprintf(Out, Size, " (%.*s+%#llx)", static_cast<int>(Name.size()), Name.data(),
+             static_cast<unsigned long long>(GuestAddr - LoadBase));
+  }
+  VMATracking.Mutex.unlock_shared();
+}
+
 FEXCore::HLE::ExecutableRangeInfo SyscallHandler::QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
   auto lk = FEXCore::GuardSignalDeferringSection<std::shared_lock>(VMATracking.Mutex, Thread);
   auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
@@ -697,6 +718,9 @@ SyscallHandler::TrackMmap(FEXCore::Core::InternalThreadState* Thread, uint64_t a
       Inserted = true;
     }
     Resource = &ResourceIt->second;
+    if (Inserted && PathLength != -1) {
+      Resource->Filename = fextl::string(Tmp, PathLength);
+    }
 
     // Only handle FDs that are backed by regular files that are executable
     if (PathLength != -1 && S_ISREG(buf.st_mode) && (buf.st_mode & S_IXUSR)) {

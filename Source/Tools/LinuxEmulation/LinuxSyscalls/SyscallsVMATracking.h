@@ -64,6 +64,8 @@ struct MappedResource {
 
   bool RequiresDelayedCacheLoad = false;
   fextl::vector<Elf64_Phdr> ProgramHeaders;
+  // The mapped file's path, for the module a forwarded fault names
+  fextl::string Filename;
 };
 
 union VMAProt {

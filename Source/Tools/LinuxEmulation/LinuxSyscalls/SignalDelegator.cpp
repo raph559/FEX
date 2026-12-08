@@ -109,9 +109,27 @@ void SignalDelegator::HandleSignal(FEX::HLE::ThreadStateObject* Thread, int Sign
         const auto HostPC = ArchHelpers::Context::GetPc(UContext);
         auto CTX = Thread->Thread->CTX;
         const bool InJIT = CTX->IsAddressInCodeBuffer(Thread->Thread, HostPC);
-        LogMan::Msg::IFmt("guest fault {}: signal {} code {} address {:#x}, host pc {:#x}{}, guest rip {:#x}", N, Signal,
+        const uint64_t GuestRIP = InJIT ? CTX->RestoreRIPFromHostPC(Thread->Thread, HostPC) : Thread->Thread->CurrentFrame->State.rip;
+        // The module and offset of the guest code, and outside FEX's code (a jump to a null host address, a host
+        // library) the guest code that called out, from the host return address.
+        char Where[256], CallerWhere[256];
+        FEX::HLE::_SyscallHandler->DescribeGuestAddress(GuestRIP, Where, sizeof(Where));
+        fextl::string Caller;
+#ifdef ARCHITECTURE_arm64
+        if (!InJIT) {
+          const uint64_t HostLR = ArchHelpers::Context::GetArmReg(UContext, 30);
+          if (CTX->IsAddressInCodeBuffer(Thread->Thread, HostLR)) {
+            const uint64_t CallerRIP = CTX->RestoreRIPFromHostPC(Thread->Thread, HostLR);
+            FEX::HLE::_SyscallHandler->DescribeGuestAddress(CallerRIP, CallerWhere, sizeof(CallerWhere));
+            Caller = fextl::fmt::format(", host lr {:#x} from guest rip {:#x}{}", HostLR, CallerRIP, CallerWhere);
+          } else {
+            Caller = fextl::fmt::format(", host lr {:#x}", HostLR);
+          }
+        }
+#endif
+        LogMan::Msg::IFmt("guest fault {}: signal {} code {} address {:#x}, host pc {:#x}{}, guest rip {:#x}{}{}", N, Signal,
                           SigInfo->si_code, reinterpret_cast<uintptr_t>(SigInfo->si_addr), HostPC, InJIT ? " (JIT)" : "",
-                          InJIT ? CTX->RestoreRIPFromHostPC(Thread->Thread, HostPC) : Thread->Thread->CurrentFrame->State.rip);
+                          GuestRIP, Where, Caller);
       }
     }
 
