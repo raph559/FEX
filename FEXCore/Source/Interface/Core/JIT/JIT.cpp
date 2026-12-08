@@ -700,7 +700,7 @@ void Arm64JITCore::ClearCache() {
 
   auto CodeBuffer = GetEmptyCodeBuffer();
   JITMemory::Stats.Clears.fetch_add(1, std::memory_order_relaxed);
-  SetBuffer(CodeBuffer->Ptr, CodeBuffer->AllocatedSize);
+  SetBuffer(CodeBuffer->Ptr, CodeBuffer->AllocatedSize.load(std::memory_order_relaxed));
   SetWriteDelta(JITMemory::WriteDeltaFor(CodeBuffer->Ptr));
   EmitDetectionString();
 
@@ -1133,12 +1133,19 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
       }
 
       // NOTE: 16-byte alignment of the new cursor offset must be preserved for block linking records
-      SetBuffer(CurrentCodeBuffer->Ptr, CurrentCodeBuffer->AllocatedSize);
+      SetBuffer(CurrentCodeBuffer->Ptr, CurrentCodeBuffer->AllocatedSize.load(std::memory_order_relaxed));
       SetWriteDelta(JITMemory::WriteDeltaFor(CurrentCodeBuffer->Ptr));
       SetCursorOffset(CodeBuffers.LatestOffset);
       Align16B();
       if ((GetCursorOffset() + TempSize) > CurrentCodeBuffer->UsableSize()) {
-        CTX->ClearCodeCache(ThreadState);
+        if (CurrentCodeBuffer->TryGrowInPlace(GetCursorOffset() + TempSize + FEXCore::Utils::FEX_PAGE_SIZE)) {
+          SetBuffer(CurrentCodeBuffer->Ptr, CurrentCodeBuffer->AllocatedSize.load(std::memory_order_relaxed));
+          SetWriteDelta(JITMemory::WriteDeltaFor(CurrentCodeBuffer->Ptr));
+          SetCursorOffset(CodeBuffers.LatestOffset);
+          Align16B();
+        } else {
+          CTX->ClearCodeCache(ThreadState);
+        }
       }
 
       CodeBuffers.LatestOffset = GetCursorOffset();

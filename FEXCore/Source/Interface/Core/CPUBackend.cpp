@@ -354,12 +354,14 @@ namespace CPU {
   CodeBuffer::CodeBuffer(size_t Size)
     : AllocatedSize(Size) {
     // Memory from the host runs faster: with no room left for this size, a smaller buffer from it is better than
-    // FEX's own memory (on iOS the host translates code there instead of running it).
+    // FEX's own memory (on iOS the host translates code there instead of running it). Drop down to 4 MiB so
+    // multi-process launchers and Electron/Chromium helpers still fit inside the shared host pool.
+    constexpr size_t MIN_HOST_CODE_SIZE = 1024 * 1024 * 4;
     Ptr = nullptr;
-    for (size_t Try = Size; !Ptr && Try >= INITIAL_CODE_SIZE; Try /= 2) {
+    for (size_t Try = Size; !Ptr && Try >= MIN_HOST_CODE_SIZE; Try /= 2) {
       Ptr = static_cast<uint8_t*>(JITMemory::Allocate(Try));
       if (Ptr) {
-        AllocatedSize = Try;
+        AllocatedSize.store(Try, std::memory_order_relaxed);
       }
       if (!JITMemory::HostAllocates()) {
         break;
@@ -393,13 +395,38 @@ namespace CPU {
     ReleaseMemory();
   }
 
+  bool CodeBuffer::TryGrowInPlace(size_t MinNeeded) {
+    if (!HostAllocated || MemoryReleased) {
+      return false;
+    }
+    const size_t Cur = AllocatedSize.load(std::memory_order_relaxed);
+    if (Cur >= MAX_CODE_SIZE) {
+      return false;
+    }
+    constexpr size_t MIN_GROW_STEP = 1024 * 1024 * 4;
+    size_t Target = std::min<size_t>(std::max<size_t>(Cur * 2, FEXCore::AlignUp(MinNeeded, MIN_GROW_STEP)), MAX_CODE_SIZE);
+    while (Target >= MinNeeded && Target > Cur) {
+      if (JITMemory::Grow(Ptr, Target)) {
+        AllocatedSize.store(Target, std::memory_order_release);
+        return true;
+      }
+      const size_t Delta = Target - Cur;
+      if (Delta <= MIN_GROW_STEP) {
+        break;
+      }
+      Target = Cur + FEXCore::AlignUp(Delta / 2, MIN_GROW_STEP);
+    }
+    return false;
+  }
+
   void CodeBuffer::ReleaseMemory() {
     if (MemoryReleased) {
       return;
     }
     MemoryReleased = true;
-    if (!HostAllocated || !JITMemory::Free(Ptr, AllocatedSize)) {
-      FEXCore::Allocator::VirtualFree(Ptr, AllocatedSize);
+    const size_t Size = AllocatedSize.load(std::memory_order_relaxed);
+    if (!HostAllocated || !JITMemory::Free(Ptr, Size)) {
+      FEXCore::Allocator::VirtualFree(Ptr, Size);
     }
   }
 
@@ -450,12 +477,13 @@ namespace CPU {
 
   fextl::shared_ptr<CodeBuffer> CodeBufferManager::GetLatest() {
     if (!Latest) {
-      if (FEXCore::Config::Get_ENABLECODECACHINGWIP() || JITMemory::HostAllocates()) {
+      if (FEXCore::Config::Get_ENABLECODECACHINGWIP()) {
         // Start with a larger code buffer to avoid resizes that would discard
-        // code loaded from caches. Memory from the host is already set aside: each resize would only throw away
-        // every block compiled so far.
+        // code loaded from caches.
         AllocateNew(MAX_CODE_SIZE);
       } else {
+        // On host code memory, start at INITIAL_CODE_SIZE (16 MiB) so multiple concurrent processes share the pool,
+        // and grow in place via TryGrowInPlace up to MAX_CODE_SIZE without discarding compiled blocks.
         AllocateNew(INITIAL_CODE_SIZE);
       }
     }
@@ -468,7 +496,7 @@ namespace CPU {
       return GetLatest();
     }
 
-    auto NewCodeBufferSize = GetLatest()->AllocatedSize;
+    auto NewCodeBufferSize = GetLatest()->AllocatedSize.load(std::memory_order_relaxed);
     NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MAX_CODE_SIZE);
     return AllocateNew(NewCodeBufferSize);
   }
@@ -478,7 +506,8 @@ namespace CPU {
     auto CheckCodeBuffer = [](CodeBuffer& Buffer, uintptr_t Address) {
       // The last page of the code buffer is protected, so we need to exclude it from the valid range
       // when checking if the address is in the code buffer.
-      uintptr_t LastPageAddr = AlignDown(reinterpret_cast<uintptr_t>(Buffer.Ptr) + Buffer.AllocatedSize - 1, FEXCore::Utils::FEX_PAGE_SIZE);
+      uintptr_t LastPageAddr =
+        AlignDown(reinterpret_cast<uintptr_t>(Buffer.Ptr) + Buffer.AllocatedSize.load(std::memory_order_acquire) - 1, FEXCore::Utils::FEX_PAGE_SIZE);
       return (Address >= reinterpret_cast<uintptr_t>(Buffer.Ptr) && Address < LastPageAddr);
     };
 

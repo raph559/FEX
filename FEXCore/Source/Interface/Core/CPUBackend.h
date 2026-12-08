@@ -43,7 +43,7 @@ struct GuestToHostMap;
 namespace CPU {
   struct CodeBuffer {
     uint8_t* Ptr;
-    size_t AllocatedSize; // including guard page; see UsableSize()
+    std::atomic<size_t> AllocatedSize; // including guard page; see UsableSize()
     bool HostAllocated {}; // from the host (FEXCore/Utils/JITMemory.h): no guard page, given back to the host
     bool MemoryReleased {}; // given back already: only threads that compile before running code still hold it
 
@@ -57,12 +57,15 @@ namespace CPU {
 
     ~CodeBuffer();
 
+    // Extends a host-allocated buffer in place without discarding compiled blocks; caller holds CodeBufferWriteMutex.
+    bool TryGrowInPlace(size_t MinNeeded);
+
     // Gives the code memory back before the last reference goes (ContextImpl::ReleaseSleepersCodeBuffers).
     void ReleaseMemory();
 
     /// Returns the number of bytes available for storing code
     size_t UsableSize() const {
-      return AllocatedSize - FEXCore::Utils::FEX_PAGE_SIZE;
+      return AllocatedSize.load(std::memory_order_acquire) - FEXCore::Utils::FEX_PAGE_SIZE;
     }
   };
 

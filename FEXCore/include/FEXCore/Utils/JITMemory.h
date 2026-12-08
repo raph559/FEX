@@ -15,6 +15,7 @@
 //   0x4d46(2, Ptr, Size)    gives it back; -EINVAL when the host did not allocate Ptr
 //   0x4d46(3, Function)     an address JIT code can call Function at (when the host runs JIT code itself)
 //   0x4d46(5, &LowBase)     4 GiB-aligned host base of the virtual < 4 GiB guest aperture (or ENOSYS)
+//   0x4d46(6, Ptr, NewSize) extends a host allocation in place if trailing chunks are free, or -errno
 // Anything else refuses the call (ENOSYS), and FEX keeps its own allocations with a distance of 0.
 namespace FEXCore::JITMemory {
 enum : uint32_t {
@@ -105,6 +106,19 @@ inline void* Allocate(size_t Size) {
   for (uintptr_t Seen = HostLow.load(); Low < Seen && !HostLow.compare_exchange_weak(Seen, Low);) {}
   for (uintptr_t Seen = HostHigh.load(); High > Seen && !HostHigh.compare_exchange_weak(Seen, High);) {}
   return reinterpret_cast<void*>(Ptr);
+}
+
+// Extends a host code buffer in place to NewSize without moving or discarding compiled blocks.
+inline bool Grow(void* Ptr, size_t NewSize) {
+  if (!(HostMode.load(std::memory_order_relaxed) & HOST_ALLOCATES)) {
+    return false;
+  }
+  if (HostCall(6, reinterpret_cast<long>(Ptr), static_cast<long>(NewSize)) != 0) {
+    return false;
+  }
+  uintptr_t High = reinterpret_cast<uintptr_t>(Ptr) + NewSize;
+  for (uintptr_t Seen = HostHigh.load(); High > Seen && !HostHigh.compare_exchange_weak(Seen, High);) {}
+  return true;
 }
 
 // True when the host took it back (it had allocated it).
