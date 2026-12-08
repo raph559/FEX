@@ -112,6 +112,10 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
   static constexpr size_t CALLRET_STACK_SIZE {0x10000};
 
   // Clear every populated return-stack entry in user space without madvise/page-fault churn.
+  // Only the guest address is cleared: a return uses an entry only when it matches, and no return goes to 0. Another
+  // thread clears this stack while its owner pushes (an invalidation goes to every thread), and clearing both words
+  // let a push land between the two stores, leaving a matching guest address with host address 0: the return then
+  // jumped to 0. One store leaves either the owner's whole entry or a guest address of 0.
   static inline void ClearCallRetStack(void* Base) {
     if (!Base) {
       return;
@@ -121,7 +125,6 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
     for (size_t i = 0; i < Count; ++i) {
       if (__atomic_load_n(&Entries[i * 2], __ATOMIC_RELAXED) != 0) {
         __atomic_store_n(&Entries[i * 2], 0ULL, __ATOMIC_RELEASE);
-        __atomic_store_n(&Entries[i * 2 + 1], 0ULL, __ATOMIC_RELAXED);
       }
     }
   }
