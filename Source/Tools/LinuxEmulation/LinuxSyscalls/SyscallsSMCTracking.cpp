@@ -308,6 +308,44 @@ LoadCodeCache(FEXCore::Core::InternalThreadState& Thread, VMATracking::VMATracki
   return Result;
 }
 
+// When a writable MAP_SHARED mapping is created or made writable after an executable alias of the same file
+// already exists, write-protect the overlapping writable pages so the first write through the new alias traps
+// and invalidates any cached translations of the executable alias (e.g. CoreCLR's W^X double mapper).
+static void ProtectSharedWritableAgainstExecMirrors(FEX::HLE::VMATracking::VMATracking& VMATracking, uint64_t Base, uint64_t Size, int Prot) {
+  const auto Top = Base + Size;
+  auto Mapping = VMATracking.VMAs.lower_bound(Top);
+  while (Mapping != VMATracking.VMAs.begin()) {
+    Mapping--;
+    const auto MapBase = Mapping->first;
+    const auto MapTop = MapBase + Mapping->second.Length;
+    if (MapTop <= Base) {
+      break;
+    }
+    if (!Mapping->second.Flags.Shared || !Mapping->second.Resource) {
+      continue;
+    }
+    const auto SubBase = std::max(MapBase, Base);
+    const auto SubSize = std::min(MapTop, Top) - SubBase;
+    const auto OffsetBase = SubBase - MapBase + Mapping->second.Offset;
+    const auto OffsetTop = OffsetBase + SubSize;
+
+    for (auto VMA = Mapping->second.Resource->FirstVMA; VMA; VMA = VMA->ResourceNextVMA) {
+      if (VMA->Base == MapBase || !VMA->Prot.Executable) {
+        continue;
+      }
+      const auto VMAOffsetBase = VMA->Offset;
+      const auto VMAOffsetTop = VMAOffsetBase + VMA->Length;
+      if (VMAOffsetBase < OffsetTop && VMAOffsetTop > OffsetBase) {
+        const auto MirroredBase = std::max(VMAOffsetBase, OffsetBase);
+        const auto MirroredSize = std::min(OffsetTop, VMAOffsetTop) - MirroredBase;
+        const auto ProtectAddr = SubBase + (MirroredBase - OffsetBase);
+        auto rv = ::mprotect(reinterpret_cast<void*>(ProtectAddr), MirroredSize, Prot & ~PROT_WRITE);
+        LogMan::Throw::AFmt(rv == 0, "mprotect({}, {}) failed", ProtectAddr, MirroredSize);
+      }
+    }
+  }
+}
+
 void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState* Thread, void* addr, size_t length, int prot, int flags,
                                 int fd, off_t offset) {
   LOGMAN_THROW_A_FMT(Is64Bit || (length >> 32) == 0, "values must fit to 32 bits");
@@ -350,6 +388,9 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
     }
 
     LateMetadata = TrackMmap(Thread, Result, length, prot, flags, fd, offset, CachedSection);
+    if (SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK && (flags & MAP_SHARED) && (prot & PROT_WRITE)) {
+      ProtectSharedWritableAgainstExecMirrors(VMATracking, Result, Size, prot);
+    }
     PendingResourceDeletion = VMATracking.HasPendingResourceDeletions();
   }
 
@@ -495,6 +536,11 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
     }
 
     TrackMprotect(Thread, addr, len, prot);
+    if (SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK && (prot & PROT_WRITE)) {
+      const auto Base = reinterpret_cast<uint64_t>(addr) & FEXCore::Utils::FEX_PAGE_MASK;
+      const auto Size = FEXCore::AlignUp(len, FEXCore::Utils::FEX_PAGE_SIZE);
+      ProtectSharedWritableAgainstExecMirrors(VMATracking, Base, Size, prot);
+    }
   }
 
   InvalidateCodeRangeIfNecessary(Thread, reinterpret_cast<uint64_t>(addr), len, false);
