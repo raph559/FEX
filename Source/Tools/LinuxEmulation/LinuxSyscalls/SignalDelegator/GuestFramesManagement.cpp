@@ -23,6 +23,23 @@ $end_info$
 
 namespace FEX::HLE {
 constexpr uint32_t X86_SA_RESTORER = 0x04000000;
+
+// Linux x86 (get_sigframe): a frame that would leave the alternate signal stack its thread is on, or switches to, is
+// not written, and the process gets SIGSEGV. Written anyway, the frames of a handler that faults again on each
+// delivery walk down past the stack into whatever lies below it (Mono's crash handler in a Unity game did, hundreds
+// of times, under Pinguin on iOS, where the memory below belonged to the host). Top is the stack pointer the frame
+// starts from, Bottom the lowest byte it writes.
+static bool FrameLeavesAltStack(const stack_t* GuestStack, uint64_t Top, uint64_t Bottom) {
+  if (GuestStack->ss_flags & SS_DISABLE) {
+    return false;
+  }
+  const uint64_t Base = reinterpret_cast<uint64_t>(GuestStack->ss_sp);
+  const uint64_t Size = GuestStack->ss_size;
+  const auto OnStack = [Base, Size](uint64_t SP) {
+    return SP > Base && SP - Base <= Size;
+  };
+  return OnStack(Top) && !OnStack(Bottom);
+}
 // Total number of layouts that siginfo supports.
 enum class SigInfoLayout {
   LAYOUT_KILL,
@@ -366,6 +383,7 @@ void SignalDelegator::RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState* Th
 uint64_t SignalDelegator::SetupFrame_x64(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* ContextBackup,
                                          FEXCore::Core::CpuStateFrame* Frame, int Signal, siginfo_t* HostSigInfo, void* ucontext,
                                          GuestSigAction* GuestAction, stack_t* GuestStack, uint64_t NewGuestSP, const uint32_t eflags) {
+  const uint64_t FrameTop = NewGuestSP;
 
   // Back up past the redzone, which is 128bytes
   // 32-bit doesn't have a redzone
@@ -402,6 +420,10 @@ uint64_t SignalDelegator::SetupFrame_x64(FEXCore::Core::InternalThreadState* Thr
   NewGuestSP -= sizeof(FEXCore::x86_64::ucontext_t);
   NewGuestSP = FEXCore::AlignDown(NewGuestSP, alignof(FEXCore::x86_64::ucontext_t));
   uint64_t UContextLocation = NewGuestSP;
+
+  if (FrameLeavesAltStack(GuestStack, FrameTop, UContextLocation - 8)) {
+    return 0;
+  }
 
   ContextBackup->FPStateLocation = FPStateLocation;
   ContextBackup->UContextLocation = UContextLocation;
@@ -526,6 +548,7 @@ uint64_t SignalDelegator::SetupFrame_ia32(FEXCore::Core::InternalThreadState* Th
                                           GuestSigAction* GuestAction, stack_t* GuestStack, uint64_t NewGuestSP, const uint32_t eflags) {
 
   const uint64_t SignalReturn = reinterpret_cast<uint64_t>(VDSOPointers.VDSO_kernel_sigreturn);
+  const uint64_t FrameTop = NewGuestSP;
 
   NewGuestSP -= sizeof(uint64_t);
   NewGuestSP = FEXCore::AlignDown(NewGuestSP, alignof(uint64_t));
@@ -545,6 +568,10 @@ uint64_t SignalDelegator::SetupFrame_ia32(FEXCore::Core::InternalThreadState* Th
   NewGuestSP -= sizeof(SigFrame_i32);
   NewGuestSP = FEXCore::AlignDown(NewGuestSP, alignof(SigFrame_i32));
   uint64_t SigFrameLocation = NewGuestSP;
+
+  if (FrameLeavesAltStack(GuestStack, FrameTop, SigFrameLocation)) {
+    return 0;
+  }
 
   ContextBackup->FPStateLocation = FPStateLocation;
   ContextBackup->UContextLocation = SigFrameLocation;
@@ -657,6 +684,7 @@ uint64_t SignalDelegator::SetupRTFrame_ia32(FEXCore::Core::InternalThreadState* 
                                             GuestSigAction* GuestAction, stack_t* GuestStack, uint64_t NewGuestSP, const uint32_t eflags) {
 
   const uint64_t SignalReturn = reinterpret_cast<uint64_t>(VDSOPointers.VDSO_kernel_rt_sigreturn);
+  const uint64_t FrameTop = NewGuestSP;
 
   NewGuestSP -= sizeof(uint64_t);
   NewGuestSP = FEXCore::AlignDown(NewGuestSP, alignof(uint64_t));
@@ -677,6 +705,9 @@ uint64_t SignalDelegator::SetupRTFrame_ia32(FEXCore::Core::InternalThreadState* 
   NewGuestSP = FEXCore::AlignDown(NewGuestSP, alignof(RTSigFrame_i32));
 
   uint64_t SigFrameLocation = NewGuestSP;
+  if (FrameLeavesAltStack(GuestStack, FrameTop, SigFrameLocation)) {
+    return 0;
+  }
   RTSigFrame_i32* guest_uctx = FEXCore::JITMemory::LowToHostPtr<RTSigFrame_i32>(SigFrameLocation);
   // Store where the host context lives in the guest stack.
   *FEXCore::JITMemory::LowToHostPtr<uint64_t>(HostStackLocation) = (uint64_t)ContextBackup;

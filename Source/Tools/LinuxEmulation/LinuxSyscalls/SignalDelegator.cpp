@@ -51,6 +51,10 @@ __attribute__((naked)) static void sigrestore() {
 
 constexpr static uint32_t X86_MINSIGSTKSZ = 2048;
 
+// Set on the thread whose guest signal frame did not fit on its alternate stack (FrameLeavesAltStack): the signal is
+// not delivered and the process gets SIGSEGV, as on Linux.
+static thread_local bool GuestFrameDidNotFit = false;
+
 static FEX::HLE::ThreadStateObject* GetThreadFromAltStack(const stack_t& alt_stack) {
   // The thread object lives just before the alt-stack begin.
   FEX::HLE::ThreadStateObject* ThreadObject {};
@@ -410,6 +414,10 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
       NewGuestSP = SetupFrame_ia32(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, GuestStack, NewGuestSP, eflags);
     }
   }
+  if (NewGuestSP == 0) {
+    GuestFrameDidNotFit = true;
+    return false;
+  }
 
   Frame->State.rip = reinterpret_cast<uint64_t>(GuestAction->sigaction_handler.sigaction);
   Frame->State.gregs[FEXCore::X86State::REG_RSP] = NewGuestSP;
@@ -738,6 +746,23 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
       memcpy(&_context->uc_sigmask, &NewMask, sizeof(uint64_t));
 
       // We handled this signal, continue running
+      return;
+    }
+    if (GuestFrameDidNotFit) {
+      GuestFrameDidNotFit = false;
+      // Linux's force_sigsegv: SIGSEGV with its default action, sent now and unblocked for when this handler returns,
+      // so the process ends before any more of the guest's code runs.
+      static constexpr char Message[] = "FEX: a signal frame does not fit on the guest's alternate signal stack: SIGSEGV, "
+                                        "as on Linux\n";
+      [[maybe_unused]] auto Written = write(STDERR_FILENO, Message, sizeof(Message) - 1);
+      CTX->FlushAndCloseCodeMap();
+      FEX::HLE::_SyscallHandler->TM.CleanupForExit();
+      signal(SIGSEGV, SIG_DFL);
+      uint64_t Mask {};
+      memcpy(&Mask, &_context->uc_sigmask, sizeof(Mask));
+      Mask &= ~(1ULL << (SIGSEGV - 1));
+      memcpy(&_context->uc_sigmask, &Mask, sizeof(Mask));
+      FHU::Syscalls::tgkill(::getpid(), FHU::Syscalls::gettid(), SIGSEGV);
       return;
     }
     ERROR_AND_DIE_FMT("Unhandled guest exception");
