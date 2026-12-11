@@ -49,7 +49,7 @@ constexpr uint32_t TLS_NextEntry = 12;
 constexpr uint32_t TLS_MaxEntry = TLS_NextEntry + 3;
 
 uint64_t SetThreadArea(FEXCore::Core::CpuStateFrame* Frame, void* tls) {
-  struct x32::user_desc* u_info = reinterpret_cast<struct x32::user_desc*>(tls);
+  struct x32::user_desc* u_info = FEXCore::JITMemory::LowToHostPtr(reinterpret_cast<struct x32::user_desc*>(tls));
   FaultSafeUserMemAccess::VerifyIsReadable(u_info, sizeof(*u_info));
 
   if (u_info->entry_number == -1) {

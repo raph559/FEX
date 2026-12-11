@@ -238,7 +238,7 @@ struct FEX_ANNOTATE("alias-x86_32-iovec") FEX_ANNOTATE("fex-match") iovec32 {
 
   operator iovec() const {
     iovec vec {};
-    vec.iov_base = reinterpret_cast<void*>(iov_base);
+    vec.iov_base = FEXCore::JITMemory::LowToHostPtr<void>(static_cast<uint64_t>(iov_base));
     vec.iov_len = iov_len;
     return vec;
   }

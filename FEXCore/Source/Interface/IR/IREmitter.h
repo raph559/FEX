@@ -50,7 +50,7 @@ public:
   // These inlining helpers are used by IRDefines.inc so define first.
   Ref InlineMem(OpSize Size, Ref Offset, MemOffsetType OffsetType, uint8_t& OffsetScale, bool TSO = false) {
     uint64_t Imm {};
-    if (OffsetType != MemOffsetType::SXTX || !IsValueConstant(WrapNode(Offset), &Imm)) {
+    if ((OffsetType != MemOffsetType::SXTX && OffsetType != MemOffsetType::HOST_SXTX) || !IsValueConstant(WrapNode(Offset), &Imm)) {
       return Offset;
     }
 

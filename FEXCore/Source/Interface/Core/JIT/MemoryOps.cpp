@@ -661,7 +661,13 @@ ARMEmitter::Register Arm64JITCore::TranslateGuestAddressImm(ARMEmitter::Register
 
 ARMEmitter::ExtendedMemOperand Arm64JITCore::GenerateMemOperand(
   IR::OpSize AccessSize, ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset, IR::MemOffsetType OffsetType, uint8_t OffsetScale) {
-  if (EffectiveLowBase()) {
+  const bool IsHost = OffsetType == IR::MemOffsetType::HOST_SXTX || OffsetType == IR::MemOffsetType::HOST_UXTW;
+  if (OffsetType == IR::MemOffsetType::HOST_SXTX) {
+    OffsetType = IR::MemOffsetType::SXTX;
+  } else if (OffsetType == IR::MemOffsetType::HOST_UXTW) {
+    OffsetType = IR::MemOffsetType::UXTW;
+  }
+  if (EffectiveLowBase() && !IsHost) {
     if (Offset.IsInvalid()) {
       mov(ARMEmitter::Size::i64Bit, TMP1, Base);
     } else {
@@ -745,6 +751,11 @@ ARMEmitter::Register Arm64JITCore::ApplyMemOperand(IR::OpSize AccessSize, ARMEmi
     LoadConstant(ARMEmitter::Size::i64Bit, Tmp, Const);
     add(ARMEmitter::Size::i64Bit, Tmp, Base, Tmp, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(OffsetScale));
   } else {
+    if (OffsetType == IR::MemOffsetType::HOST_SXTX) {
+      OffsetType = IR::MemOffsetType::SXTX;
+    } else if (OffsetType == IR::MemOffsetType::HOST_UXTW) {
+      OffsetType = IR::MemOffsetType::UXTW;
+    }
     auto RegOffset = GetReg(Offset);
     switch (OffsetType) {
     case IR::MemOffsetType::SXTX:

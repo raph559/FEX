@@ -465,7 +465,7 @@ struct host_to_guest_convertible {
   {
     // TODO: Assert upper 32 bits are zero
     guest_layout<T> ret;
-    ret.data = reinterpret_cast<uintptr_t>(from.data);
+    ret.data = fex_host_to_low_addr(reinterpret_cast<uintptr_t>(from.data));
     return ret;
   }
 
@@ -587,7 +587,7 @@ public:
     Next -= sizeof(T);
     Next &= ~uintptr_t {alignof(T) - 1};
     FEX::HLE::MoveGuestStack(Next);
-    return new (reinterpret_cast<void*>(Next)) T {std::forward<Args>(args)...};
+    return new (reinterpret_cast<void*>(fex_low_to_host_addr(Next))) T {std::forward<Args>(args)...};
   }
 };
 #endif
@@ -604,7 +604,8 @@ struct CallbackUnpack<Result(Args...)> {
     GuestStackBumpAllocator GuestStack;
     auto& packed_args = *GuestStack.New<PackedArguments<Result, guest_layout<Args>...>>(to_guest(to_host_layout(args))...);
 #endif
-    guestcall->CallCallback(guestcall->GuestUnpacker, guestcall->GuestTarget, &packed_args);
+    guestcall->CallCallback(guestcall->GuestUnpacker, guestcall->GuestTarget,
+                            reinterpret_cast<void*>(fex_host_to_low_addr(reinterpret_cast<uintptr_t>(&packed_args))));
 
     if constexpr (!std::is_void_v<Result>) {
       return packed_args.rv;

@@ -77,38 +77,43 @@ auto fcntlHandler = [](FEXCore::Core::CpuStateFrame* Frame, int fd, int cmd, uin
   case OP_GETLK64_32: {
     cmd = F_GETLK;
     lock_arg = (void*)&tmp;
-    FaultSafeUserMemAccess::VerifyIsReadable(reinterpret_cast<void*>(arg), sizeof(flock64_32));
-    tmp = *reinterpret_cast<flock64_32*>(arg);
+    auto* host_arg = FEXCore::JITMemory::LowToHostPtr<flock64_32>(arg);
+    FaultSafeUserMemAccess::VerifyIsReadable(host_arg, sizeof(flock64_32));
+    tmp = *host_arg;
     break;
   }
   case OP_SETLK64_32: {
     cmd = F_SETLK;
     lock_arg = (void*)&tmp;
-    FaultSafeUserMemAccess::VerifyIsReadable(reinterpret_cast<void*>(arg), sizeof(flock64_32));
-    tmp = *reinterpret_cast<flock64_32*>(arg);
+    auto* host_arg = FEXCore::JITMemory::LowToHostPtr<flock64_32>(arg);
+    FaultSafeUserMemAccess::VerifyIsReadable(host_arg, sizeof(flock64_32));
+    tmp = *host_arg;
     break;
   }
   case OP_SETLKW64_32: {
     cmd = F_SETLKW;
     lock_arg = (void*)&tmp;
-    FaultSafeUserMemAccess::VerifyIsReadable(reinterpret_cast<void*>(arg), sizeof(flock64_32));
-    tmp = *reinterpret_cast<flock64_32*>(arg);
+    auto* host_arg = FEXCore::JITMemory::LowToHostPtr<flock64_32>(arg);
+    FaultSafeUserMemAccess::VerifyIsReadable(host_arg, sizeof(flock64_32));
+    tmp = *host_arg;
     break;
   }
   case F_OFD_SETLK:
   case F_OFD_GETLK:
   case F_OFD_SETLKW: {
     lock_arg = (void*)&tmp;
-    FaultSafeUserMemAccess::VerifyIsReadable(reinterpret_cast<void*>(arg), sizeof(flock64_32));
-    tmp = *reinterpret_cast<flock64_32*>(arg);
+    auto* host_arg = FEXCore::JITMemory::LowToHostPtr<flock64_32>(arg);
+    FaultSafeUserMemAccess::VerifyIsReadable(host_arg, sizeof(flock64_32));
+    tmp = *host_arg;
     break;
   }
   case F_GETLK:
   case F_SETLK:
   case F_SETLKW: {
     lock_arg = (void*)&tmp;
-    FaultSafeUserMemAccess::VerifyIsReadable(reinterpret_cast<void*>(arg), sizeof(flock_32));
-    tmp = *reinterpret_cast<flock_32*>(arg);
+    auto* host_arg = FEXCore::JITMemory::LowToHostPtr<flock_32>(arg);
+    FaultSafeUserMemAccess::VerifyIsReadable(host_arg, sizeof(flock_32));
+    tmp = *host_arg;
     break;
   }
 
@@ -122,18 +127,21 @@ auto fcntlHandler = [](FEXCore::Core::CpuStateFrame* Frame, int fd, int cmd, uin
   if (Result != -1) {
     switch (old_cmd) {
     case OP_GETLK64_32: {
-      FaultSafeUserMemAccess::VerifyIsWritable(reinterpret_cast<void*>(arg), sizeof(flock64_32));
-      *reinterpret_cast<flock64_32*>(arg) = tmp;
+      auto* host_arg = FEXCore::JITMemory::LowToHostPtr<flock64_32>(arg);
+      FaultSafeUserMemAccess::VerifyIsWritable(host_arg, sizeof(flock64_32));
+      *host_arg = tmp;
       break;
     }
     case F_OFD_GETLK: {
-      FaultSafeUserMemAccess::VerifyIsWritable(reinterpret_cast<void*>(arg), sizeof(flock64_32));
-      *reinterpret_cast<flock64_32*>(arg) = tmp;
+      auto* host_arg = FEXCore::JITMemory::LowToHostPtr<flock64_32>(arg);
+      FaultSafeUserMemAccess::VerifyIsWritable(host_arg, sizeof(flock64_32));
+      *host_arg = tmp;
       break;
     }
     case F_GETLK: {
-      FaultSafeUserMemAccess::VerifyIsWritable(reinterpret_cast<void*>(arg), sizeof(flock_32));
-      *reinterpret_cast<flock_32*>(arg) = tmp;
+      auto* host_arg = FEXCore::JITMemory::LowToHostPtr<flock_32>(arg);
+      FaultSafeUserMemAccess::VerifyIsWritable(host_arg, sizeof(flock_32));
+      *host_arg = tmp;
       break;
     } break;
     case F_DUPFD:

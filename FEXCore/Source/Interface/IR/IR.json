@@ -89,7 +89,9 @@
     "class MemOffsetType : uint8_t": [
       "SXTX = 0,",
       "UXTW = 1,",
-      "SXTW = 2,"
+      "SXTW = 2,",
+      "HOST_SXTX = 3,",
+      "HOST_UXTW = 4,"
     ],
     "class RegClass : uint32_t": [
       "Invalid  = 0,",

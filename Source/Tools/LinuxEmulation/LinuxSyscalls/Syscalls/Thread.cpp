@@ -139,20 +139,21 @@ FEX::HLE::ThreadStateObject* CreateNewThread(FEXCore::Context::Context* CTX, FEX
 
   // Sets the child TID to pointer in ParentTID
   if (flags & CLONE_PARENT_SETTID) {
-    *reinterpret_cast<pid_t*>(args->args.parent_tid) = Result;
+    *FEXCore::JITMemory::LowToHostPtr<pid_t>(args->args.parent_tid) = Result;
   }
 
   // Sets the child TID to the pointer in ChildTID
   if (flags & CLONE_CHILD_SETTID) {
-    NewThread->ThreadInfo.set_child_tid = reinterpret_cast<int32_t*>(args->args.child_tid);
-    *reinterpret_cast<pid_t*>(args->args.child_tid) = Result;
+    auto* host_child_tid = FEXCore::JITMemory::LowToHostPtr<int32_t>(args->args.child_tid);
+    NewThread->ThreadInfo.set_child_tid = host_child_tid;
+    *host_child_tid = Result;
   }
 
   // When the thread exits, clear the child thread ID at ChildTID
   // Additionally wakeup a futex at that address
   // Address /may/ be changed with SET_TID_ADDRESS syscall
   if (flags & CLONE_CHILD_CLEARTID) {
-    NewThread->ThreadInfo.clear_child_tid = reinterpret_cast<int32_t*>(args->args.child_tid);
+    NewThread->ThreadInfo.clear_child_tid = FEXCore::JITMemory::LowToHostPtr<int32_t>(args->args.child_tid);
   }
 
   // clone3 flag
@@ -162,7 +163,7 @@ FEX::HLE::ThreadStateObject* CreateNewThread(FEXCore::Context::Context* CTX, FEX
     if (Result == ~0ULL) {
       LogMan::Msg::EFmt("Couldn't get pidfd of TID {}\n", Result);
     } else {
-      *reinterpret_cast<int*>(args->args.pidfd) = pidfd;
+      *FEXCore::JITMemory::LowToHostPtr<int>(args->args.pidfd) = pidfd;
     }
   }
 
@@ -264,8 +265,8 @@ uint64_t ForkGuest(FEXCore::Core::InternalThreadState* Thread, FEXCore::Core::Cp
   const uint64_t flags = args->args.flags;
   auto stack = reinterpret_cast<const void*>(args->args.stack);
   const uint64_t stack_size = args->args.stack_size;
-  auto parent_tid = reinterpret_cast<pid_t*>(args->args.parent_tid);
-  auto child_tid = reinterpret_cast<pid_t*>(args->args.child_tid);
+  auto parent_tid = FEXCore::JITMemory::LowToHostPtr<pid_t>(args->args.parent_tid);
+  auto child_tid = FEXCore::JITMemory::LowToHostPtr<pid_t>(args->args.child_tid);
   auto tls = reinterpret_cast<void*>(args->args.tls);
   const uint64_t exit_signal = args->args.exit_signal;
 
@@ -565,7 +566,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
 
   REGISTER_SYSCALL_IMPL(set_tid_address, [](FEXCore::Core::CpuStateFrame* Frame, int* tidptr) -> uint64_t {
     auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
-    ThreadObject->ThreadInfo.clear_child_tid = tidptr;
+    ThreadObject->ThreadInfo.clear_child_tid = FEXCore::JITMemory::LowToHostPtr<int32_t>(tidptr);
     return ThreadObject->ThreadInfo.TID;
   });
 

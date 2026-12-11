@@ -438,23 +438,23 @@ static uint64_t SetSockOpt(int sockfd, int level, int optname, auto_compat_ptr<v
         return -EINVAL;
       }
 
-      sock_fprog32* prog = reinterpret_cast<sock_fprog32*>(optval.Ptr);
+      sock_fprog32* prog = reinterpret_cast<sock_fprog32*>(static_cast<void*>(optval));
       sock_fprog64 prog64 {};
       prog64.len = prog->len;
-      prog64.filter = prog->filter;
+      prog64.filter = FEXCore::JITMemory::LowToHost(prog->filter);
 
       Result = ::syscall(SYSCALL_DEF(setsockopt), sockfd, level, optname, &prog64, sizeof(sock_fprog64));
       break;
     }
     case SO_RCVTIMEO_OLD: {
       // _OLD uses old_timeval32. Needs to be converted
-      struct timeval tv64 = *reinterpret_cast<timeval32*>(optval.Ptr);
+      struct timeval tv64 = *reinterpret_cast<timeval32*>(static_cast<void*>(optval));
       Result = ::syscall(SYSCALL_DEF(setsockopt), sockfd, level, SO_RCVTIMEO_NEW, &tv64, sizeof(tv64));
       break;
     }
     case SO_SNDTIMEO_OLD: {
       // _OLD uses old_timeval32. Needs to be converted
-      struct timeval tv64 = *reinterpret_cast<timeval32*>(optval.Ptr);
+      struct timeval tv64 = *reinterpret_cast<timeval32*>(static_cast<void*>(optval));
       Result = ::syscall(SYSCALL_DEF(setsockopt), sockfd, level, SO_SNDTIMEO_NEW, &tv64, sizeof(tv64));
       break;
     }
@@ -536,10 +536,10 @@ static uint64_t SetSockOpt(int sockfd, int level, int optname, auto_compat_ptr<v
     case SO_RCVMARK:
     case SO_PASSPIDFD:
     case SO_PEERPIDFD:
-    default: Result = ::syscall(SYSCALL_DEF(setsockopt), sockfd, level, optname, reinterpret_cast<const void*>(optval.Ptr), optlen); break;
+    default: Result = ::syscall(SYSCALL_DEF(setsockopt), sockfd, level, optname, static_cast<const void*>(optval), optlen); break;
     }
   } else {
-    Result = ::syscall(SYSCALL_DEF(setsockopt), sockfd, level, optname, reinterpret_cast<const void*>(optval.Ptr), optlen);
+    Result = ::syscall(SYSCALL_DEF(setsockopt), sockfd, level, optname, static_cast<const void*>(optval), optlen);
   }
 
   SYSCALL_ERRNO();
@@ -552,15 +552,27 @@ static uint64_t GetSockOpt(int sockfd, int level, int optname, auto_compat_ptr<v
     case SO_RCVTIMEO_OLD: {
       // _OLD uses old_timeval32. Needs to be converted
       struct timeval tv64 {};
-      Result = ::syscall(SYSCALL_DEF(getsockopt), sockfd, level, SO_RCVTIMEO_NEW, &tv64, sizeof(tv64));
-      *reinterpret_cast<timeval32*>(optval.Ptr) = tv64;
+      socklen_t len = sizeof(tv64);
+      Result = ::syscall(SYSCALL_DEF(getsockopt), sockfd, level, SO_RCVTIMEO_NEW, &tv64, &len);
+      if (Result == 0) {
+        *reinterpret_cast<timeval32*>(static_cast<void*>(optval)) = tv64;
+        if (optlen) {
+          *optlen = sizeof(timeval32);
+        }
+      }
       break;
     }
     case SO_SNDTIMEO_OLD: {
       // _OLD uses old_timeval32. Needs to be converted
       struct timeval tv64 {};
-      Result = ::syscall(SYSCALL_DEF(getsockopt), sockfd, level, SO_SNDTIMEO_NEW, &tv64, sizeof(tv64));
-      *reinterpret_cast<timeval32*>(optval.Ptr) = tv64;
+      socklen_t len = sizeof(tv64);
+      Result = ::syscall(SYSCALL_DEF(getsockopt), sockfd, level, SO_SNDTIMEO_NEW, &tv64, &len);
+      if (Result == 0) {
+        *reinterpret_cast<timeval32*>(static_cast<void*>(optval)) = tv64;
+        if (optlen) {
+          *optlen = sizeof(timeval32);
+        }
+      }
       break;
     }
     // Each optname as a reminder which setting has been manually checked
@@ -716,11 +728,11 @@ void RegisterSocket(FEX::HLE::SyscallHandler* Handler) {
       break;
     }
     case OP_SENDMSG: {
-      return SendMsg(Arguments[0], reinterpret_cast<const struct msghdr32*>(Arguments[1]), Arguments[2]);
+      return SendMsg(Arguments[0], FEXCore::JITMemory::LowToHostPtr<const struct msghdr32>(static_cast<uint64_t>(Arguments[1])), Arguments[2]);
       break;
     }
     case OP_RECVMSG: {
-      return RecvMsg(Arguments[0], reinterpret_cast<struct msghdr32*>(Arguments[1]), Arguments[2]);
+      return RecvMsg(Arguments[0], FEXCore::JITMemory::LowToHostPtr<struct msghdr32>(static_cast<uint64_t>(Arguments[1])), Arguments[2]);
       break;
     }
     case OP_ACCEPT4: {
@@ -728,7 +740,7 @@ void RegisterSocket(FEX::HLE::SyscallHandler* Handler) {
       break;
     }
     case OP_RECVMMSG: {
-      timespec32* timeout_ts = reinterpret_cast<timespec32*>(Arguments[4]);
+      timespec32* timeout_ts = FEXCore::JITMemory::LowToHostPtr<timespec32>(static_cast<uint64_t>(Arguments[4]));
       struct timespec tp64 {};
       struct timespec* timed_ptr {};
       if (timeout_ts) {
@@ -746,7 +758,7 @@ void RegisterSocket(FEX::HLE::SyscallHandler* Handler) {
       break;
     }
     case OP_SENDMMSG: {
-      return SendMMsg(Arguments[0], reinterpret_cast<mmsghdr_32*>(Arguments[1]), Arguments[2], Arguments[3]);
+      return SendMMsg(Arguments[0], FEXCore::JITMemory::LowToHostPtr<mmsghdr_32>(static_cast<uint64_t>(Arguments[1])), Arguments[2], Arguments[3]);
       break;
     }
     default: LOGMAN_MSG_A_FMT("Unsupported socketcall op: {}", call); break;

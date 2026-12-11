@@ -56,10 +56,12 @@ static void PrintArg(fextl::stringstream* out, const IRListView*, CondClass Arg)
 }
 
 static void PrintArg(fextl::stringstream* out, const IRListView*, MemOffsetType Arg) {
-  static constexpr std::array<std::string_view, 3> Names = {
+  static constexpr std::array<std::string_view, 5> Names = {
     "SXTX",
     "UXTW",
     "SXTW",
+    "HOST_SXTX",
+    "HOST_UXTW",
   };
 
   *out << Names[FEXCore::ToUnderlying(Arg)];

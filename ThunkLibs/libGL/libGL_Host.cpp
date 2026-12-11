@@ -75,7 +75,6 @@ static void fexfn_impl_libGL_GL_SetGuestXDisplayString(uintptr_t GuestTarget, ui
 #include "thunkgen_host_libGL.inl"
 
 
-#ifndef IS_32BIT_THUNK
 #include <atomic>
 
 namespace gl_low4g {
@@ -215,7 +214,6 @@ static void wrap_static_loaders() {
 }
 
 } // namespace gl_low4g
-#endif // !IS_32BIT_THUNK
 
 auto fexfn_impl_libGL_glXGetProcAddress(const GLubyte* name) -> void (*)() {
   using VoidFn = void (*)();
@@ -300,11 +298,7 @@ auto fexfn_impl_libGL_glXGetProcAddress(const GLubyte* name) -> void (*)() {
 #endif
   }
   VoidFn real = (VoidFn)glXGetProcAddress((const GLubyte*)name);
-#ifndef IS_32BIT_THUNK
   return gl_low4g::wrap_proc_addr(name_sv, real);
-#else
-  return real;
-#endif
 }
 
 // TODO: unsigned int *glXEnumerateVideoDevicesNV (Display *dpy, int screen, int *nelements);
@@ -658,9 +652,7 @@ ExportEntry* fexthunks_exports_libGL() {
   if (!fexldr_init_libGL()) {
     return nullptr;
   }
-#ifndef IS_32BIT_THUNK
   gl_low4g::wrap_static_loaders();
-#endif
   return exports;
 }
 }
