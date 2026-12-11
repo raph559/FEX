@@ -175,6 +175,8 @@ struct ThunkHandler_impl final : public FEX::HLE::ThunkHandler {
 
   void LoadLib(std::string_view Name);
 
+  FEX_CONFIG_OPT(Is64BitMode, IS64BIT_MODE);
+
 private:
   // Bits in a SHA256 sum are already randomly distributed, so truncation yields a suitable hash function
   struct TruncatingSHA256Hash {
@@ -206,7 +208,6 @@ private:
      &ThunkFunctions::AllocateHostTrampolineForGuestFunction},
   };
 
-  FEX_CONFIG_OPT(Is64BitMode, IS64BIT_MODE);
   FEX_CONFIG_OPT(ThunkHostLibsPath, THUNKHOSTLIBS);
 };
 
@@ -334,6 +335,8 @@ MakeHostTrampolineForGuestFunction(void* HostPacker, uintptr_t GuestTarget, uint
   memcpy(HostTrampoline, (void*)&HostToGuestTrampolineTemplate, HostToGuestTrampolineSize);
   GetInstanceInfo(HostTrampoline) = TrampolineInstanceInfo {
     .HostPacker = HostPacker, .CallCallback = (uintptr_t)&ThunkHandler_impl::CallCallback, .GuestUnpacker = GuestUnpacker, .GuestTarget = GuestTarget};
+  __builtin___clear_cache(reinterpret_cast<char*>(HostTrampoline),
+                          reinterpret_cast<char*>(HostTrampoline) + HostToGuestTrampolineSize);
 
   ThunkHandler->GuestcallToHostTrampoline[gci] = HostTrampoline;
   return HostTrampoline;
@@ -357,28 +360,40 @@ FEX_DEFAULT_VISIBILITY void FinalizeHostTrampolineForGuestFunction(HostToGuestTr
 
 namespace ThunkFunctions {
   void LoadLib(void* ArgsV) {
-    struct LoadlibArgs {
-      const char* Name;
-    };
-
-    auto Args = FEXCore::JITMemory::LowToHostPtr(reinterpret_cast<LoadlibArgs*>(ArgsV));
     auto ThunkHandler = reinterpret_cast<ThunkHandler_impl*>(FEX::HLE::_SyscallHandler->GetThunkHandler());
-
-    ThunkHandler->LoadLib(FEXCore::JITMemory::LowToHostPtr(Args->Name));
+    if (ThunkHandler->Is64BitMode()) {
+      struct LoadlibArgs {
+        const char* Name;
+      };
+      auto Args = FEXCore::JITMemory::LowToHostPtr(reinterpret_cast<LoadlibArgs*>(ArgsV));
+      ThunkHandler->LoadLib(FEXCore::JITMemory::LowToHostPtr(Args->Name));
+    } else {
+      struct LoadlibArgs32 {
+        uint32_t Name;
+      };
+      auto Args = FEXCore::JITMemory::LowToHostPtr(reinterpret_cast<LoadlibArgs32*>(ArgsV));
+      ThunkHandler->LoadLib(FEXCore::JITMemory::LowToHostPtr<const char>(static_cast<uint64_t>(Args->Name)));
+    }
   }
 
   void IsLibLoaded(void* ArgsRV) {
-    struct ArgsRV_t {
-      const char* Name;
-      bool rv;
-    };
-
-    auto& [Name, rv] = *FEXCore::JITMemory::LowToHostPtr(reinterpret_cast<ArgsRV_t*>(ArgsRV));
     auto ThunkHandler = reinterpret_cast<ThunkHandler_impl*>(FEX::HLE::_SyscallHandler->GetThunkHandler());
-
-    {
+    if (ThunkHandler->Is64BitMode()) {
+      struct ArgsRV_t {
+        const char* Name;
+        bool rv;
+      };
+      auto& [Name, rv] = *FEXCore::JITMemory::LowToHostPtr(reinterpret_cast<ArgsRV_t*>(ArgsRV));
       std::shared_lock lk(ThunkHandler->ThunksMutex);
       rv = ThunkHandler->Libs.contains(FEXCore::JITMemory::LowToHostPtr(Name));
+    } else {
+      struct ArgsRV32_t {
+        uint32_t Name;
+        bool rv;
+      };
+      auto& [Name, rv] = *FEXCore::JITMemory::LowToHostPtr(reinterpret_cast<ArgsRV32_t*>(ArgsRV));
+      std::shared_lock lk(ThunkHandler->ThunksMutex);
+      rv = ThunkHandler->Libs.contains(FEXCore::JITMemory::LowToHostPtr<const char>(static_cast<uint64_t>(Name)));
     }
   }
 
@@ -418,7 +433,7 @@ namespace ThunkFunctions {
       uintptr_t target_addr; // Guest function to call when branching to original_callee
     };
 
-    auto args = reinterpret_cast<args_t*>(argsv);
+    auto args = FEXCore::JITMemory::LowToHostPtr(reinterpret_cast<args_t*>(argsv));
     auto CTX = static_cast<FEXCore::Context::Context*>(ThreadObject->Thread->CTX);
     CTX->AddThunkTrampolineIRHandler(args->original_callee, args->target_addr);
   }
@@ -439,7 +454,7 @@ namespace ThunkFunctions {
       uintptr_t GuestUnpacker;
       uintptr_t GuestTarget;
       uintptr_t rv; // Pointer to host trampoline + TrampolineInstanceInfo
-    }* args = reinterpret_cast<ArgsRV_t*>(ArgsRV);
+    }* args = FEXCore::JITMemory::LowToHostPtr(reinterpret_cast<ArgsRV_t*>(ArgsRV));
 
     args->rv = (uintptr_t)MakeHostTrampolineForGuestFunction(nullptr, args->GuestTarget, args->GuestUnpacker);
   }

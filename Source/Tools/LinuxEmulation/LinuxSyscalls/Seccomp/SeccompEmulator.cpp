@@ -16,6 +16,7 @@ $end_info$
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/Utils/JITMemory.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXHeaderUtils/Syscalls.h>
 
@@ -129,9 +130,31 @@ uint64_t SeccompEmulator::Handle(FEXCore::Core::CpuStateFrame* Frame, uint32_t O
 
   switch (Op) {
   case SECCOMP_SET_MODE_STRICT: return SetModeStrict(Frame, flags, arg);
-  case SECCOMP_SET_MODE_FILTER: return SetModeFilter(Frame, flags, static_cast<const sock_fprog*>(arg));
-  case SECCOMP_GET_ACTION_AVAIL: return GetActionAvail(flags, static_cast<const uint32_t*>(arg));
-  case SECCOMP_GET_NOTIF_SIZES: return GetNotifSizes(flags, static_cast<struct seccomp_notif_sizes*>(arg));
+  case SECCOMP_SET_MODE_FILTER: {
+    if (!arg) {
+      return SetModeFilter(Frame, flags, nullptr);
+    }
+    sock_fprog host_prog {};
+    if (Is64BitMode()) {
+      const auto* guest_prog = FEXCore::JITMemory::LowToHostPtr(static_cast<const sock_fprog*>(arg));
+      host_prog.len = guest_prog->len;
+      host_prog.filter = FEXCore::JITMemory::LowToHostPtr(guest_prog->filter);
+    } else {
+      struct sock_fprog32 {
+        uint16_t len;
+        uint16_t pad;
+        uint32_t filter;
+      };
+      const auto* guest_prog = FEXCore::JITMemory::LowToHostPtr(static_cast<const sock_fprog32*>(arg));
+      host_prog.len = guest_prog->len;
+      host_prog.filter = FEXCore::JITMemory::LowToHostPtr<sock_filter>(static_cast<uint64_t>(guest_prog->filter));
+    }
+    return SetModeFilter(Frame, flags, &host_prog);
+  }
+  case SECCOMP_GET_ACTION_AVAIL:
+    return GetActionAvail(flags, FEXCore::JITMemory::LowToHostPtr(static_cast<const uint32_t*>(arg)));
+  case SECCOMP_GET_NOTIF_SIZES:
+    return GetNotifSizes(flags, FEXCore::JITMemory::LowToHostPtr(static_cast<struct seccomp_notif_sizes*>(arg)));
   default:
     // operation is unknown or is not supported by this kernel version or configuration.
     return -EINVAL;

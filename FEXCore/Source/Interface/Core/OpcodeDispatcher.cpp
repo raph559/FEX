@@ -21,6 +21,7 @@ $end_info$
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/EnumUtils.h>
+#include <FEXCore/Utils/JITMemory.h>
 #include <FEXCore/Utils/LogManager.h>
 
 #include <FEXHeaderUtils/BitUtils.h>
@@ -119,7 +120,7 @@ void OpDispatchBuilder::SyscallOp(OpcodeArgs, bool IsSyscallInst) {
 
 void OpDispatchBuilder::ThunkOp(OpcodeArgs) {
   const auto GPRSize = GetGPROpSize();
-  uint8_t* sha256 = (uint8_t*)(Op->PC + 2);
+  uint8_t* sha256 = FEXCore::JITMemory::LowToHostPtr<uint8_t>(Op->PC + 2);
 
   if (Is64BitMode) {
     // x86-64 ABI puts the function argument in RDI

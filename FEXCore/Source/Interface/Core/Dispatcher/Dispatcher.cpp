@@ -537,7 +537,19 @@ void Dispatcher::EmitDispatcher() {
 
     // Store the trampoline to the guest stack
     // Guest stack is now correctly misaligned after a regular call instruction
-    str(ARMEmitter::XReg::x0, ARMEmitter::Reg::r2, 0);
+    if (uint64_t LowBase = FEXCore::JITMemory::LowBase()) {
+      ARMEmitter::ForwardLabel NoLowTranslate;
+      lsr(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r3, ARMEmitter::Reg::r2, 32);
+      (void)cbnz(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r3, &NoLowTranslate);
+      LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r3, LowBase);
+      add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r2, ARMEmitter::Reg::r2, ARMEmitter::Reg::r3);
+      (void)Bind(&NoLowTranslate);
+    }
+    if (CTX->Config.Is64BitMode) {
+      str(ARMEmitter::XReg::x0, ARMEmitter::Reg::r2, 0);
+    } else {
+      str(ARMEmitter::WReg::w0, ARMEmitter::Reg::r2, 0);
+    }
 
     // Store RIP to the context state
     str(ARMEmitter::XReg::x1, STATE_PTR(CpuStateFrame, State.rip));

@@ -74,13 +74,18 @@ voidFunc* glXGetProcAddressARB(const GLubyte* procname) {
 }
 }
 
-// Wrapper around malloc() without noexcept specifiers
+// Wrappers around malloc()/free() without noexcept specifiers
 static void* malloc_wrapper(size_t size) {
   return malloc(size);
 }
 
+static void free_wrapper(void* ptr) {
+  free(ptr);
+}
+
 static void OnInit() {
   fexfn_pack_GL_SetGuestMalloc((uintptr_t)malloc_wrapper, (uintptr_t)CallbackUnpack<decltype(malloc_wrapper)>::Unpack);
+  fexfn_pack_GL_SetGuestFree((uintptr_t)free_wrapper, (uintptr_t)CallbackUnpack<decltype(free_wrapper)>::Unpack);
   fexfn_pack_GL_SetGuestXSync((uintptr_t)XSync, (uintptr_t)CallbackUnpack<decltype(XSync)>::Unpack);
   fexfn_pack_GL_SetGuestXGetVisualInfo((uintptr_t)XGetVisualInfo, (uintptr_t)CallbackUnpack<decltype(XGetVisualInfo)>::Unpack);
   fexfn_pack_GL_SetGuestXDisplayString((uintptr_t)XDisplayString, (uintptr_t)CallbackUnpack<decltype(XDisplayString)>::Unpack);

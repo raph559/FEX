@@ -12,6 +12,14 @@ $end_info$
 #include <cstring>
 #include <dlfcn.h>
 #include <optional>
+#ifdef IS_32BIT_THUNK
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+#endif
 
 #include "PackedArguments.h"
 
@@ -64,8 +72,147 @@ template<>
 inline constexpr bool fex_is_opaque_handle_ptr<void> = true;
 #endif
 
+#ifdef IS_32BIT_THUNK
+// True when a 64-bit host address directly corresponds to a valid 32-bit guest address.
+static inline bool fex_host_ptr_in_guest32(uintptr_t host_addr) {
+  if (uint64_t base = fex_low_mem_base()) {
+    return host_addr >= base + 0x10000ULL && host_addr < base + 0x100000000ULL;
+  }
+  return (host_addr >> 32) == 0;
+}
+
+// 32-bit token table for host function pointers returned via glXGetProcAddress / dlsym.
+// Tokens live in the unmapped low guard region [0x2000, 0x8000) so they are non-null,
+// fit in 32 bits, never collide with guest RAM (>= 0x10000), and never collide with each other.
+static constexpr uintptr_t FEX_HOST_PROC_BASE = 0x2000;
+static constexpr size_t FEX_HOST_PROC_SLOTS = 6144; // [0x2000, 0x8000) stride 4
+static constexpr uintptr_t FEX_HOST_PROC_END = FEX_HOST_PROC_BASE + FEX_HOST_PROC_SLOTS * 4;
+
+struct FexHostProcTable {
+  std::mutex mu;
+  std::unordered_map<std::string, uint32_t> by_name;
+  std::atomic<uintptr_t> slots[FEX_HOST_PROC_SLOTS] {};
+  size_t next = 0;
+};
+
+inline FexHostProcTable& fex_host_proc_table() {
+  static FexHostProcTable tbl;
+  return tbl;
+}
+
+inline uintptr_t fex_register_host_proc(std::string_view name, uintptr_t host_fn) {
+  if (!host_fn) {
+    return 0;
+  }
+  auto& tbl = fex_host_proc_table();
+  std::lock_guard lk(tbl.mu);
+  std::string key(name);
+  auto it = tbl.by_name.find(key);
+  if (it != tbl.by_name.end()) {
+    size_t idx = (it->second - FEX_HOST_PROC_BASE) >> 2;
+    tbl.slots[idx].store(host_fn, std::memory_order_release);
+    return it->second;
+  }
+  if (tbl.next >= FEX_HOST_PROC_SLOTS) {
+    fprintf(stderr, "ERROR: 32-bit host proc table exhausted (%zu)\n", tbl.next);
+    std::abort();
+  }
+  size_t idx = tbl.next++;
+  uint32_t token = static_cast<uint32_t>(FEX_HOST_PROC_BASE + (idx << 2));
+  tbl.slots[idx].store(host_fn, std::memory_order_release);
+  tbl.by_name.emplace(std::move(key), token);
+  return token;
+}
+
+inline uintptr_t fex_resolve_host_proc(uintptr_t token) {
+  if (token >= FEX_HOST_PROC_BASE && token < FEX_HOST_PROC_END && ((token - FEX_HOST_PROC_BASE) & 3) == 0) {
+    size_t idx = (token - FEX_HOST_PROC_BASE) >> 2;
+    if (uintptr_t fn = fex_host_proc_table().slots[idx].load(std::memory_order_acquire)) {
+      return fn;
+    }
+  }
+  return token;
+}
+
+// 32-bit boxing table for opaque 64-bit host handle pointers (GLXContext, GLXFBConfig, GLsync).
+// Tokens live in [0x8000, 0x10000), separate from both proc tokens and guest RAM (>= 0x10000).
+template<typename T>
+inline constexpr bool fex_is_32bit_boxed_handle = false;
+
+static constexpr uintptr_t FEX_OPAQUE_HANDLE_BASE = 0x8000;
+static constexpr size_t FEX_OPAQUE_HANDLE_SLOTS = 32768; // [0x8000, 0x10000)
+static constexpr uintptr_t FEX_OPAQUE_HANDLE_END = FEX_OPAQUE_HANDLE_BASE + FEX_OPAQUE_HANDLE_SLOTS;
+
+struct FexOpaqueHandleTable {
+  std::mutex mu;
+  std::unordered_map<uintptr_t, uint32_t> host_to_token;
+  std::atomic<uintptr_t> slots[FEX_OPAQUE_HANDLE_SLOTS] {};
+  std::vector<uint32_t> free_list;
+  size_t next = 0;
+};
+
+inline FexOpaqueHandleTable& fex_opaque_handle_table() {
+  static FexOpaqueHandleTable tbl;
+  return tbl;
+}
+
+inline uint32_t fex_box_opaque_handle(const void* host_ptr) {
+  uintptr_t addr = reinterpret_cast<uintptr_t>(host_ptr);
+  if (!addr) {
+    return 0;
+  }
+  auto& tbl = fex_opaque_handle_table();
+  std::lock_guard lk(tbl.mu);
+  auto it = tbl.host_to_token.find(addr);
+  if (it != tbl.host_to_token.end()) {
+    return it->second;
+  }
+  uint32_t token = 0;
+  if (!tbl.free_list.empty()) {
+    token = tbl.free_list.back();
+    tbl.free_list.pop_back();
+  } else if (tbl.next < FEX_OPAQUE_HANDLE_SLOTS) {
+    token = static_cast<uint32_t>(FEX_OPAQUE_HANDLE_BASE + tbl.next++);
+  } else {
+    fprintf(stderr, "ERROR: 32-bit opaque handle table exhausted (%zu)\n", tbl.next);
+    std::abort();
+  }
+  tbl.slots[token - FEX_OPAQUE_HANDLE_BASE].store(addr, std::memory_order_release);
+  tbl.host_to_token.emplace(addr, token);
+  return token;
+}
+
+inline uintptr_t fex_unbox_opaque_handle(uintptr_t token) {
+  if (token >= FEX_OPAQUE_HANDLE_BASE && token < FEX_OPAQUE_HANDLE_END) {
+    return fex_opaque_handle_table().slots[token - FEX_OPAQUE_HANDLE_BASE].load(std::memory_order_acquire);
+  }
+  return token;
+}
+
+inline void fex_free_opaque_handle(const void* host_ptr) {
+  uintptr_t addr = reinterpret_cast<uintptr_t>(host_ptr);
+  if (!addr) {
+    return;
+  }
+  auto& tbl = fex_opaque_handle_table();
+  std::lock_guard lk(tbl.mu);
+  auto it = tbl.host_to_token.find(addr);
+  if (it != tbl.host_to_token.end()) {
+    uint32_t token = it->second;
+    tbl.slots[token - FEX_OPAQUE_HANDLE_BASE].store(0, std::memory_order_release);
+    tbl.free_list.push_back(token);
+    tbl.host_to_token.erase(it);
+  }
+}
+#endif
+
 template<typename T>
 static inline uintptr_t fex_translate_guest_ptr(uintptr_t addr) {
+#ifdef IS_32BIT_THUNK
+  if constexpr (fex_is_32bit_boxed_handle<std::remove_cv_t<T>>) {
+    return fex_unbox_opaque_handle(addr);
+  }
+#endif
   if constexpr (std::is_function_v<std::remove_cv_t<T>> || fex_is_opaque_handle_ptr<std::remove_cv_t<T>>) {
     return addr;
   } else {
@@ -463,8 +610,13 @@ struct host_to_guest_convertible {
 
   operator guest_layout<T>() const requires (std::is_pointer_v<T>)
   {
-    // TODO: Assert upper 32 bits are zero
     guest_layout<T> ret;
+#ifdef IS_32BIT_THUNK
+    if constexpr (fex_is_32bit_boxed_handle<std::remove_cv_t<std::remove_pointer_t<T>>>) {
+      ret.data = fex_box_opaque_handle(from.data);
+      return ret;
+    }
+#endif
     ret.data = fex_host_to_low_addr(reinterpret_cast<uintptr_t>(from.data));
     return ret;
   }
@@ -584,8 +736,9 @@ public:
 
   template<typename T, typename... Args>
   T* New(Args&&... args) {
+    constexpr uintptr_t Align = alignof(T) > 16 ? alignof(T) : 16;
     Next -= sizeof(T);
-    Next &= ~uintptr_t {alignof(T) - 1};
+    Next &= ~(Align - 1);
     FEX::HLE::MoveGuestStack(Next);
     return new (reinterpret_cast<void*>(fex_low_to_host_addr(Next))) T {std::forward<Args>(args)...};
   }
@@ -675,6 +828,9 @@ struct GuestWrapperForHostFunction<Result(Args...), GuestArgs...> {
       cb = args->a23;
     }
 
+#ifdef IS_32BIT_THUNK
+    cb = fex_resolve_host_proc(cb);
+#endif
     // This is almost the same type as "Result func(Args..., uintptr_t)", but
     // individual types annotated as passthrough are wrapped in guest_layout<>
     auto callback = reinterpret_cast<as_guest_layout_if<RetAnnotations.is_passthrough, Result, Result> (*)(

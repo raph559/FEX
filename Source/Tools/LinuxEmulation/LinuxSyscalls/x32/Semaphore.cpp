@@ -12,6 +12,7 @@ $end_info$
 #include "LinuxSyscalls/x64/Syscalls.h"
 
 #include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/Utils/JITMemory.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/fextl/vector.h>
 #include <FEXHeaderUtils/Syscalls.h>
@@ -94,7 +95,7 @@ uint64_t _ipc(FEXCore::Core::CpuStateFrame* Frame, uint32_t call, uint32_t first
 
   switch (static_cast<IPCOp>(call)) {
   case OP_SEMOP: {
-    Result = ::syscall(SYSCALL_DEF(semop), first, reinterpret_cast<struct sembuf*>(ptr), second);
+    Result = ::syscall(SYSCALL_DEF(semop), first, FEXCore::JITMemory::LowToHostPtr<struct sembuf>(static_cast<uint64_t>(ptr)), second);
     break;
   }
   case OP_SEMGET: {
@@ -159,7 +160,8 @@ uint64_t _ipc(FEXCore::Core::CpuStateFrame* Frame, uint32_t call, uint32_t first
     case GETALL:
     case SETALL: {
       // ptr is just a int32_t* in this case
-      Result = ::syscall(SYSCALL_DEF(semctl), semid, semnum, cmd, semun->array);
+      Result = ::syscall(SYSCALL_DEF(semctl), semid, semnum, cmd,
+                         FEXCore::JITMemory::LowToHostPtr<void>(static_cast<uint64_t>(semun->array)));
       break;
     }
     case SETVAL: {
@@ -177,7 +179,7 @@ uint64_t _ipc(FEXCore::Core::CpuStateFrame* Frame, uint32_t call, uint32_t first
     break;
   }
   case OP_SEMTIMEDOP: {
-    timespec32* timeout = reinterpret_cast<timespec32*>(fifth);
+    timespec32* timeout = FEXCore::JITMemory::LowToHostPtr<timespec32>(static_cast<uint64_t>(fifth));
     struct timespec tp64 {};
     struct timespec* timed_ptr {};
     if (timeout) {
@@ -186,14 +188,14 @@ uint64_t _ipc(FEXCore::Core::CpuStateFrame* Frame, uint32_t call, uint32_t first
       timed_ptr = &tp64;
     }
 
-    Result = ::syscall(SYSCALL_DEF(semtimedop), first, reinterpret_cast<struct sembuf*>(ptr), second, timed_ptr);
+    Result = ::syscall(SYSCALL_DEF(semtimedop), first, FEXCore::JITMemory::LowToHostPtr<struct sembuf>(static_cast<uint64_t>(ptr)), second, timed_ptr);
     break;
   }
   case OP_MSGSND: {
     // Requires a temporary buffer
     fextl::vector<uint8_t> Tmp(second + sizeof(size_t));
     struct msgbuf* TmpMsg = reinterpret_cast<struct msgbuf*>(Tmp.data());
-    msgbuf_32* src = reinterpret_cast<msgbuf_32*>(ptr);
+    msgbuf_32* src = FEXCore::JITMemory::LowToHostPtr<msgbuf_32>(static_cast<uint64_t>(ptr));
     FaultSafeUserMemAccess::VerifyIsReadable(src, sizeof(*src));
     FaultSafeUserMemAccess::VerifyIsReadable(src->mtext, second);
     TmpMsg->mtype = src->mtype;
@@ -209,7 +211,7 @@ uint64_t _ipc(FEXCore::Core::CpuStateFrame* Frame, uint32_t call, uint32_t first
     if (Version != 0) {
       Result = ::syscall(SYSCALL_DEF(msgrcv), first, TmpMsg, second, fifth, third);
       if (Result != -1) {
-        msgbuf_32* src = reinterpret_cast<msgbuf_32*>(ptr);
+        msgbuf_32* src = FEXCore::JITMemory::LowToHostPtr<msgbuf_32>(static_cast<uint64_t>(ptr));
         FaultSafeUserMemAccess::VerifyIsWritable(src, sizeof(*src));
         FaultSafeUserMemAccess::VerifyIsWritable(src->mtext, Result);
         src->mtype = TmpMsg->mtype;
@@ -221,10 +223,10 @@ uint64_t _ipc(FEXCore::Core::CpuStateFrame* Frame, uint32_t call, uint32_t first
         compat_uptr_t msgp;
         compat_long_t msgtyp;
       };
-      compat_ipc_kludge* ipck = reinterpret_cast<compat_ipc_kludge*>(ptr);
+      compat_ipc_kludge* ipck = FEXCore::JITMemory::LowToHostPtr<compat_ipc_kludge>(static_cast<uint64_t>(ptr));
       Result = ::syscall(SYSCALL_DEF(msgrcv), first, TmpMsg, second, ipck->msgtyp, third);
       if (Result != -1) {
-        msgbuf_32* src = reinterpret_cast<msgbuf_32*>(ipck->msgp);
+        msgbuf_32* src = FEXCore::JITMemory::LowToHostPtr<msgbuf_32>(static_cast<uint64_t>(ipck->msgp));
         FaultSafeUserMemAccess::VerifyIsWritable(src, sizeof(*src));
         FaultSafeUserMemAccess::VerifyIsWritable(src->mtext, Result);
         ipck->msgtyp = TmpMsg->mtype;
@@ -295,7 +297,7 @@ uint64_t _ipc(FEXCore::Core::CpuStateFrame* Frame, uint32_t call, uint32_t first
     }
     auto Result = FEX::HLE::_SyscallHandler->GuestShmat(false, Frame->Thread, first, reinterpret_cast<const void*>(ptr), second);
     if (!FEX::HLE::HasSyscallError(Result)) {
-      *reinterpret_cast<uint32_t*>(third) = Result;
+      *FEXCore::JITMemory::LowToHostPtr<uint32_t>(static_cast<uint64_t>(third)) = Result;
     }
     return Result;
   }
@@ -440,7 +442,8 @@ void RegisterSemaphore(FEX::HLE::SyscallHandler* Handler) {
     case GETALL:
     case SETALL: {
       // ptr is just a int32_t* in this case
-      Result = ::syscall(SYSCALL_DEF(semctl), semid, semnum, cmd, semun->array);
+      Result = ::syscall(SYSCALL_DEF(semctl), semid, semnum, cmd,
+                         FEXCore::JITMemory::LowToHostPtr<void>(static_cast<uint64_t>(semun->array)));
       break;
     }
     case SETVAL: {

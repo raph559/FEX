@@ -23,11 +23,14 @@ struct fex_gen_config<glXGetProcAddress> : fexgen::custom_host_impl, fexgen::cus
 
 // internal use
 void GL_SetGuestMalloc(uintptr_t, uintptr_t);
+void GL_SetGuestFree(uintptr_t, uintptr_t);
 void GL_SetGuestXSync(uintptr_t, uintptr_t);
 void GL_SetGuestXGetVisualInfo(uintptr_t, uintptr_t);
 void GL_SetGuestXDisplayString(uintptr_t, uintptr_t);
 template<>
 struct fex_gen_config<GL_SetGuestMalloc> : fexgen::custom_guest_entrypoint, fexgen::custom_host_impl {};
+template<>
+struct fex_gen_config<GL_SetGuestFree> : fexgen::custom_guest_entrypoint, fexgen::custom_host_impl {};
 template<>
 struct fex_gen_config<GL_SetGuestXSync> : fexgen::custom_guest_entrypoint, fexgen::custom_host_impl {};
 template<>

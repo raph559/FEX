@@ -295,7 +295,7 @@ struct FEX_ANNOTATE("alias-x86_32-stack_t") FEX_ANNOTATE("fex-match") stack_t32 
 
   operator stack_t() const {
     stack_t ss {};
-    ss.ss_sp = ss_sp;
+    ss.ss_sp = reinterpret_cast<void*>(static_cast<uintptr_t>(ss_sp.Ptr));
     ss.ss_flags = ss_flags;
     ss.ss_size = ss_size;
     return ss;
@@ -1105,7 +1105,7 @@ union FEX_ANNOTATE("alias-x86_32-sigval") FEX_ANNOTATE("fex-match") sigval32 {
 
   operator sigval() const {
     sigval val {};
-    val.sival_ptr = sival_ptr;
+    val.sival_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(sival_ptr.Ptr));
     return val;
   }
 

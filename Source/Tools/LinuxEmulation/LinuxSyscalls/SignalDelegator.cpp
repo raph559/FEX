@@ -16,6 +16,7 @@ $end_info$
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/CompilerDefs.h>
+#include <FEXCore/Utils/JITMemory.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/FPState.h>
@@ -289,7 +290,7 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
       }
     }
 
-    OldSP = *reinterpret_cast<uint64_t*>(GuestSP);
+    OldSP = *FEXCore::JITMemory::LowToHostPtr<uint64_t>(GuestSP);
   }
 
   uintptr_t NewSP = OldSP;
