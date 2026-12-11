@@ -28,6 +28,7 @@ $end_info$
 #include <cerrno>
 #include <csignal>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <linux/futex.h>
@@ -120,6 +121,20 @@ void SignalDelegator::HandleSignal(FEX::HLE::ThreadStateObject* Thread, int Sign
         char Where[256], CallerWhere[256];
         FEX::HLE::_SyscallHandler->DescribeGuestAddress(GuestRIP, Where, sizeof(Where));
         fextl::string Caller;
+        // Outside FEX's code, the host library and offset, which the host knows (0x4d46(7)): a fault in a library
+        // the guest called through a thunk (Mesa) otherwise shows only as an address.
+        char HostWhere[264] = " (JIT)";
+        const auto DescribeHost = [](uint64_t Address, char* Out, size_t Size) {
+          char Name[256];
+          if (FEXCore::JITMemory::HostCall(7, static_cast<long>(Address), reinterpret_cast<long>(Name)) == 0) {
+            snprintf(Out, Size, " (%s)", Name);
+          } else {
+            Out[0] = 0;
+          }
+        };
+        if (!InJIT) {
+          DescribeHost(HostPC, HostWhere, sizeof(HostWhere));
+        }
 #ifdef ARCHITECTURE_arm64
         if (!InJIT) {
           const uint64_t HostLR = ArchHelpers::Context::GetArmReg(UContext, 30);
@@ -128,13 +143,15 @@ void SignalDelegator::HandleSignal(FEX::HLE::ThreadStateObject* Thread, int Sign
             FEX::HLE::_SyscallHandler->DescribeGuestAddress(CallerRIP, CallerWhere, sizeof(CallerWhere));
             Caller = fextl::fmt::format(", host lr {:#x} from guest rip {:#x}{}", HostLR, CallerRIP, CallerWhere);
           } else {
-            Caller = fextl::fmt::format(", host lr {:#x}", HostLR);
+            char LRWhere[264];
+            DescribeHost(HostLR, LRWhere, sizeof(LRWhere));
+            Caller = fextl::fmt::format(", host lr {:#x}{}", HostLR, LRWhere);
           }
         }
 #endif
         LogMan::Msg::IFmt("guest fault {}: signal {} code {} address {:#x}, host pc {:#x}{}, guest rip {:#x}{}{}", N, Signal,
-                          SigInfo->si_code, reinterpret_cast<uintptr_t>(SigInfo->si_addr), HostPC, InJIT ? " (JIT)" : "",
-                          GuestRIP, Where, Caller);
+                          SigInfo->si_code, reinterpret_cast<uintptr_t>(SigInfo->si_addr), HostPC, HostWhere, GuestRIP,
+                          Where, Caller);
       }
     }
 

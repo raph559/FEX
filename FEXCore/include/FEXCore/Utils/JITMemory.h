@@ -16,6 +16,8 @@
 //   0x4d46(3, Function)     an address JIT code can call Function at (when the host runs JIT code itself)
 //   0x4d46(5, &LowBase)     4 GiB-aligned host base of the virtual < 4 GiB guest aperture (or ENOSYS)
 //   0x4d46(6, Ptr, NewSize) extends a host allocation in place if trailing chunks are free, or -errno
+//   0x4d46(7, Address, Name) writes the file and offset of a host address outside FEX's code into Name (256 bytes),
+//                           or -ENOENT
 // Anything else refuses the call (ENOSYS), and FEX keeps its own allocations with a distance of 0.
 namespace FEXCore::JITMemory {
 enum : uint32_t {
