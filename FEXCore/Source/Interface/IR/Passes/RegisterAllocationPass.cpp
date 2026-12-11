@@ -655,10 +655,24 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
       bool AnySpilledBeforeThisInstruction = AnySpilled;
 
-      // These do not read or write registers, and must be skipped for merging.
-      // Since we'd be doing this check anyway for merging, do the check now so
-      // we can skip the rest of the logic too.
-      if (IROp->Op == OP_GUESTOPCODE || IROp->Op == OP_INLINECONSTANT) {
+      // Inline constants do not read or write registers, and must be skipped for merging.
+      if (IROp->Op == OP_INLINECONSTANT) {
+        continue;
+      }
+
+      // OP_GUESTOPCODE marks a fault/exception boundary for a side-effecting guest
+      // instruction. Only Push+Push and Pop+Pop may merge across it because they
+      // hoist the merged op before LastNode (at the earlier instruction's RIP).
+      // Merging a prior instruction's move/constant into a faulting instruction
+      // deletes that prior write, leaving stale SRA state if the instruction faults
+      // (e.g. speculative < 4 GiB recompile, SMC single-step restart, or guest SIGSEGV).
+      if (IROp->Op == OP_GUESTOPCODE) {
+        if (LastNode) {
+          const auto LastOp = IR->GetOp<IROp_Header>(LastNode)->Op;
+          if (LastOp != OP_PUSH && LastOp != OP_POP) {
+            LastNode = nullptr;
+          }
+        }
         continue;
       }
 
