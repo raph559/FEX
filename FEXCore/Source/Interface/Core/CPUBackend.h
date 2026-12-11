@@ -65,7 +65,7 @@ namespace CPU {
 
     /// Returns the number of bytes available for storing code
     size_t UsableSize() const {
-      return AllocatedSize.load(std::memory_order_acquire) - FEXCore::Utils::FEX_PAGE_SIZE;
+      return AllocatedSize.load(std::memory_order_acquire) - FEXCore::Utils::HOST_GUARD_PAGE_SIZE;
     }
   };
 

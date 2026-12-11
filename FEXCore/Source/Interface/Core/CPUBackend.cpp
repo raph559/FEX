@@ -375,9 +375,9 @@ namespace CPU {
 
     // The host's code memory is its own to protect: no guard page, name or huge pages there.
     if (!HostAllocated) {
-      // Protect the last page of the allocated buffer to trigger SIGSEGV on write access
-      uintptr_t LastPageAddr = AlignDown(reinterpret_cast<uintptr_t>(Ptr) + Size - 1, FEXCore::Utils::FEX_PAGE_SIZE);
-      if (!FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(LastPageAddr), FEXCore::Utils::FEX_PAGE_SIZE,
+      // Protect the last host page of the allocated buffer to trigger SIGSEGV on write access
+      uintptr_t LastPageAddr = AlignDown(reinterpret_cast<uintptr_t>(Ptr) + Size - 1, FEXCore::Utils::HOST_GUARD_PAGE_SIZE);
+      if (!FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(LastPageAddr), FEXCore::Utils::HOST_GUARD_PAGE_SIZE,
                                               FEXCore::Allocator::ProtectOptions::None)) {
         LogMan::Msg::EFmt("Failed to mprotect last page of code buffer.");
       }
@@ -507,7 +507,7 @@ namespace CPU {
       // The last page of the code buffer is protected, so we need to exclude it from the valid range
       // when checking if the address is in the code buffer.
       uintptr_t LastPageAddr =
-        AlignDown(reinterpret_cast<uintptr_t>(Buffer.Ptr) + Buffer.AllocatedSize.load(std::memory_order_acquire) - 1, FEXCore::Utils::FEX_PAGE_SIZE);
+        AlignDown(reinterpret_cast<uintptr_t>(Buffer.Ptr) + Buffer.AllocatedSize.load(std::memory_order_acquire) - 1, FEXCore::Utils::HOST_GUARD_PAGE_SIZE);
       return (Address >= reinterpret_cast<uintptr_t>(Buffer.Ptr) && Address < LastPageAddr);
     };
 

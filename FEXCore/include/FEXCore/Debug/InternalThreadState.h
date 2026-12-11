@@ -87,7 +87,7 @@ struct UnalignedExclusiveStore {
   uint8_t Size;
 };
 
-struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCore::Allocator::FEXAllocOperators {
+struct alignas(FEXCore::Utils::HOST_GUARD_PAGE_SIZE) InternalThreadState : public FEXCore::Allocator::FEXAllocOperators {
   FEXCore::Core::CpuStateFrame* const CurrentFrame = &BaseFrameState;
 
   FEXCore::Context::Context* const CTX;
@@ -142,13 +142,22 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
   // BaseFrameState should always be at the end, directly before the interrupt fault page
   FEXCore::Core::CpuStateFrame BaseFrameState {};
 
-  // Can be reprotected as RO to trigger an interrupt at generated code block entrypoints
-  alignas(FEXCore::Utils::FEX_PAGE_SIZE) uint8_t InterruptFaultPage[FEXCore::Utils::FEX_PAGE_SIZE];
+  // Can be reprotected as PROT_NONE to trigger an interrupt at deferred-signal exits and block entrypoints.
+  // Must occupy its own host page (16 KiB on Apple Silicon / iOS) so mprotect(PROT_NONE) does not share a page
+  // with BaseFrameState or neighbouring heap allocations.
+  alignas(FEXCore::Utils::HOST_GUARD_PAGE_SIZE) uint8_t InterruptFaultPage[FEXCore::Utils::HOST_GUARD_PAGE_SIZE];
 };
 static_assert(std::is_standard_layout_v<FEXCore::Core::InternalThreadState>);
-// Maximum unsigned-offset store range for fault page.
+static_assert(offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) % FEXCore::Utils::HOST_GUARD_PAGE_SIZE == 0,
+              "InterruptFaultPage must be aligned to HOST_GUARD_PAGE_SIZE");
+static_assert(sizeof(FEXCore::Core::InternalThreadState) % FEXCore::Utils::HOST_GUARD_PAGE_SIZE == 0,
+              "InternalThreadState size must be a multiple of HOST_GUARD_PAGE_SIZE");
+// Maximum unsigned-offset 64-bit store range (str xzr, [STATE, #imm]) for fault page.
 static_assert(
-  (offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState)) <= 65520,
-  "Fault page is outside of immediate range from CPU state");
+  (offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState)) % 8 == 0,
+  "Fault page offset from CPU state must be 8-byte aligned");
+static_assert(
+  (offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState)) <= 32760,
+  "Fault page is outside of 64-bit immediate store range from CPU state");
 
 } // namespace FEXCore::Core
