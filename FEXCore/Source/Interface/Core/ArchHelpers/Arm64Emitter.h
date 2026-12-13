@@ -140,6 +140,8 @@ protected:
     uint32_t FPRSpillMask {~0U};
     bool FPRs {true};
     bool NZCV {true};
+    // Turn AFP off for the C code to be called (FillStaticRegs turns it back on).
+    bool FPCR {true};
   };
 
   struct FillStaticRegOptions final {
@@ -197,6 +199,10 @@ protected:
   // - X9-X15, X19-X29, X31
   // - Low 128-bits of v8-v31
   size_t SpillForPreserveAllABICall(ARMEmitter::Register TmpReg, bool FPRs = true);
+  // Writes to the CPU state the static registers SpillForABICall writes there, without pushing anything or changing
+  // FPCR, for code in the dispatcher that does an ABI call's work itself: a signal taken there builds its frame from
+  // the state, as during the call, so it finds the same guest registers.
+  void SpillStaticRegsForSignals(ARMEmitter::Register TmpReg);
   void FillForPreserveAllABICall(bool FPRs = true);
 
   size_t SpillForABICall(bool SupportsPreserveAllABI, ARMEmitter::Register TmpReg, bool FPRs = true) {

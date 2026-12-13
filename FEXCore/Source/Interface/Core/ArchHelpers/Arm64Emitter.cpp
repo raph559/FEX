@@ -680,7 +680,7 @@ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Regi
 
 void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOptions Options) {
 #ifndef VIXL_SIMULATOR
-  if (EmitterCTX->HostFeatures.SupportsAFP) {
+  if (Options.FPCR && EmitterCTX->HostFeatures.SupportsAFP) {
     // Disable AFP features when spilling registers.
     //
     // Disable FPCR.NEP and FPCR.AH and FPCR.FIZ
@@ -1074,6 +1074,21 @@ size_t Arm64Emitter::SpillForPreserveAllABICall(ARMEmitter::Register TmpReg, boo
   PushGeneralRegisters(TmpReg, DynamicGPRs);
 
   return SPOffset;
+}
+
+void Arm64Emitter::SpillStaticRegsForSignals(ARMEmitter::Register TmpReg) {
+  SpillStaticRegOptions Options {.FPCR = false};
+  if (EmitterCTX->HostFeatures.SupportsPreserveAllABI) {
+    const auto CanUseSVE256 = EmitterCTX->HostFeatures.SupportsSVE256;
+    if (EmitterCTX->Config.Is64BitMode()) {
+      Options.GPRSpillMask = x64::PreserveAll_SRAMask;
+      Options.FPRSpillMask = CanUseSVE256 ? x64::PreserveAll_SRAFPRSVEMask : x64::PreserveAll_SRAFPRMask;
+    } else {
+      Options.GPRSpillMask = x32::PreserveAll_SRAMask;
+      Options.FPRSpillMask = CanUseSVE256 ? x32::PreserveAll_SRAFPRSVEMask : x32::PreserveAll_SRAFPRMask;
+    }
+  }
+  SpillStaticRegs(TmpReg, Options);
 }
 
 void Arm64Emitter::FillForPreserveAllABICall(bool FPRs) {

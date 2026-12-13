@@ -661,6 +661,11 @@ void Dispatcher::EmitDispatcher() {
 
   Start = reinterpret_cast<uint64_t>(DispatchPtr);
   End = GetCursorAddress<uint64_t>();
+  // The emitter does not check the end of its buffer.
+  if (End - reinterpret_cast<uint64_t>(GetBufferBase()) > MAX_DISPATCHER_CODE_SIZE) {
+    ERROR_AND_DIE_FMT("Dispatcher code takes {} bytes, more than its {}", End - reinterpret_cast<uint64_t>(GetBufferBase()),
+                      MAX_DISPATCHER_CODE_SIZE);
+  }
   ClearICache(reinterpret_cast<void*>(DispatchPtr), End - reinterpret_cast<uint64_t>(DispatchPtr));
 
   if (CTX->Config.BlockJITNaming()) {
@@ -926,6 +931,7 @@ void Dispatcher::EmitF64ToExtF80() {
 void Dispatcher::EmitExtF80ToF64Inline(ARMEmitter::ForwardLabel* Slow) {
   ARMEmitter::ForwardLabel Zero, Directed, UpOrZero, Pack;
 
+  SpillStaticRegsForSignals(TMP1);
   umov<ARMEmitter::SubRegSize::i64Bit>(TMP1, VTMP1, 0);
   umov<ARMEmitter::SubRegSize::i16Bit>(TMP2, VTMP1, 4);
   and_(ARMEmitter::Size::i32Bit, TMP3, TMP2, 0x7FFF);
@@ -986,6 +992,7 @@ void Dispatcher::EmitExtF80ToF64Inline(ARMEmitter::ForwardLabel* Slow) {
 void Dispatcher::EmitExtF80ToF32Inline(ARMEmitter::ForwardLabel* Slow) {
   ARMEmitter::ForwardLabel Zero, Directed, UpOrZero, Pack;
 
+  SpillStaticRegsForSignals(TMP1);
   umov<ARMEmitter::SubRegSize::i64Bit>(TMP1, VTMP1, 0);
   umov<ARMEmitter::SubRegSize::i16Bit>(TMP2, VTMP1, 4);
   and_(ARMEmitter::Size::i32Bit, TMP3, TMP2, 0x7FFF);
@@ -1062,6 +1069,7 @@ void Dispatcher::EmitF80ArithEnter(ARMEmitter::ForwardLabel* Slow) {
   stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::x4, ARMEmitter::XReg::x5, ARMEmitter::Reg::rsp, -48);
   stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x6, ARMEmitter::XReg::x7, ARMEmitter::Reg::rsp, 16);
   stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x8, ARMEmitter::XReg::x9, ARMEmitter::Reg::rsp, 32);
+  SpillStaticRegsForSignals(TMP1);
   mrs(SAVED_NZCV, ARMEmitter::SystemRegister::NZCV);
   ldrh(FCW_REG.W(), STATE, offsetof(FEXCore::Core::CPUState, FCW));
   // Precision control 1 is reserved: softfloat reports it.
@@ -2728,6 +2736,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
   switch (ABI) {
   case FABI_F80_I16_F32_PTR: {
     // Save NZCV - it's a static register (guest x86 flags) and the inline code clobbers it
+    SpillStaticRegsForSignals(TMP1);
     mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
     str(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
     EmitF32ToExtF80();
@@ -2735,6 +2744,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
     msr(ARMEmitter::SystemRegister::NZCV, TMP1);
   } break;
   case FABI_F80_I16_F64_PTR: {
+    SpillStaticRegsForSignals(TMP1);
     mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
     str(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
     EmitF64ToExtF80();
@@ -2742,6 +2752,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
     msr(ARMEmitter::SystemRegister::NZCV, TMP1);
   } break;
   case FABI_F80_I16_I16_PTR: {
+    SpillStaticRegsForSignals(TMP1);
     mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
     str(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
     EmitI16ToExtF80();
@@ -2749,6 +2760,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
     msr(ARMEmitter::SystemRegister::NZCV, TMP1);
   } break;
   case FABI_F80_I16_I32_PTR: {
+    SpillStaticRegsForSignals(TMP1);
     mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
     str(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
     EmitI32ToExtF80();
