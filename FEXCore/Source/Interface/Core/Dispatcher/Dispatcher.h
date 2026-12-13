@@ -123,6 +123,14 @@ private:
   void EmitF64ToExtF80();
   void EmitExtF80ToF32Inline(ARMEmitter::ForwardLabel* Slow);
   void EmitExtF80ToF64Inline(ARMEmitter::ForwardLabel* Slow);
+  void EmitF80ArithEnter(ARMEmitter::ForwardLabel* Slow);
+  void EmitF80ArithLeave();
+  void EmitF80ArithClassify(ARMEmitter::Register Exp, ARMEmitter::Register Sig, ARMEmitter::ForwardLabel* Zero,
+                            ARMEmitter::ForwardLabel* Slow);
+  void EmitF80ArithRoundPack(ARMEmitter::ForwardLabel* Slow);
+  void EmitF80ArithResult();
+  void EmitF80AddInline(ARMEmitter::ForwardLabel* Slow, bool Sub);
+  void EmitF80MulInline(ARMEmitter::ForwardLabel* Slow);
 
   // Shared label set for the LUT-based F64 log2 path used by both FYL2X and
   // FYL2XP1. The pool is emitted once via EmitF64Log2Constants.

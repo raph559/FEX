@@ -637,6 +637,9 @@ void Dispatcher::EmitDispatcher() {
       FABI_F64x2_F64_PTR,
       FABI_I32_I64_I64_V128_V128_I16,
       FABI_I32_V128_V128_I16,
+      FABI_F80_I16_F80_F80_ADD,
+      FABI_F80_I16_F80_F80_SUB,
+      FABI_F80_I16_F80_F80_MUL,
     }};
 
     for (auto ABI : ABIS) {
@@ -1039,6 +1042,293 @@ void Dispatcher::EmitExtF80ToF32Inline(ARMEmitter::ForwardLabel* Slow) {
   lsl(ARMEmitter::Size::i32Bit, TMP1, TMP2, 31);
   fmov(ARMEmitter::Size::i32Bit, VTMP1.S(), TMP1);
   ret();
+}
+
+// fadd, fsub and fmul without the softfloat call, for the common operands: zeros and values with their integer bit
+// set. The result is the one extF80_add, extF80_sub and extF80_mul give under the FCW's precision and rounding
+// controls, when its exponent stays where softfloat_roundPackToExtF80 takes its plain path; those raise no flag FEX
+// reports. Anything else branches to Slow with VTMP1, VTMP2, TMP4 (the fallback) and NZCV as they came, and the
+// registers saved here restored. Works in x4-x9, saved on the stack, with TMP1-TMP3; x9 keeps the guest's NZCV.
+namespace {
+constexpr auto SIG_A = ARMEmitter::XReg::x4;
+constexpr auto SE_A = ARMEmitter::XReg::x5;
+constexpr auto SIG_B = ARMEmitter::XReg::x6;
+constexpr auto SE_B = ARMEmitter::XReg::x7;
+constexpr auto FCW_REG = ARMEmitter::XReg::x8;
+constexpr auto SAVED_NZCV = ARMEmitter::XReg::x9;
+} // namespace
+
+void Dispatcher::EmitF80ArithEnter(ARMEmitter::ForwardLabel* Slow) {
+  stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::x4, ARMEmitter::XReg::x5, ARMEmitter::Reg::rsp, -48);
+  stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x6, ARMEmitter::XReg::x7, ARMEmitter::Reg::rsp, 16);
+  stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x8, ARMEmitter::XReg::x9, ARMEmitter::Reg::rsp, 32);
+  mrs(SAVED_NZCV, ARMEmitter::SystemRegister::NZCV);
+  ldrh(FCW_REG.W(), STATE, offsetof(FEXCore::Core::CPUState, FCW));
+  // Precision control 1 is reserved: softfloat reports it.
+  ubfx(ARMEmitter::Size::i32Bit, TMP1, FCW_REG, 8, 2);
+  cmp(ARMEmitter::Size::i32Bit, TMP1, 1);
+  (void)b(ARMEmitter::Condition::CC_EQ, Slow);
+  umov<ARMEmitter::SubRegSize::i64Bit>(SIG_A, VTMP1, 0);
+  umov<ARMEmitter::SubRegSize::i16Bit>(SE_A, VTMP1, 4);
+  umov<ARMEmitter::SubRegSize::i64Bit>(SIG_B, VTMP2, 0);
+  umov<ARMEmitter::SubRegSize::i16Bit>(SE_B, VTMP2, 4);
+}
+
+void Dispatcher::EmitF80ArithLeave() {
+  msr(ARMEmitter::SystemRegister::NZCV, SAVED_NZCV);
+  ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x8, ARMEmitter::XReg::x9, ARMEmitter::Reg::rsp, 32);
+  ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x6, ARMEmitter::XReg::x7, ARMEmitter::Reg::rsp, 16);
+  ldp<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::x4, ARMEmitter::XReg::x5, ARMEmitter::Reg::rsp, 48);
+}
+
+// Branches to Slow unless the operand (exponent in Exp, significand in Sig) is a zero or has its integer bit set and
+// an exponent below 0x7FFF; branches to Zero for a zero.
+void Dispatcher::EmitF80ArithClassify(ARMEmitter::Register Exp, ARMEmitter::Register Sig, ARMEmitter::ForwardLabel* Zero,
+                                      ARMEmitter::ForwardLabel* Slow) {
+  ARMEmitter::ForwardLabel Normal, ExpZero;
+  (void)cbz(ARMEmitter::Size::i32Bit, Exp, &ExpZero);
+  (void)tbz(Sig, 63, Slow);
+  add(ARMEmitter::Size::i32Bit, TMP3, Exp, 1);
+  (void)tbnz(TMP3, 15, Slow);
+  (void)b(&Normal);
+  (void)Bind(&ExpZero);
+  // Denormals and pseudo-denormals stay on softfloat.
+  (void)cbnz(ARMEmitter::Size::i64Bit, Sig, Slow);
+  (void)b(Zero);
+  (void)Bind(&Normal);
+}
+
+// Rounds SIG_A (integer bit set) with the bits below it in TMP3, exponent in TMP1 (signed), sign in bit 15 of SE_A, as
+// softfloat_roundPackToExtF80 does for the FCW's precision and rounding controls; then writes the result to VTMP1 and
+// returns to the JIT. Branches to Slow when the exponent is out of its plain path.
+void Dispatcher::EmitF80ArithRoundPack(ARMEmitter::ForwardLabel* Slow) {
+  ARMEmitter::ForwardLabel Masked, Directed80, Carry, Pack, MaskReady, MaskDirected, MaskAdd, MaskNoCarry, MaskClear;
+
+  sub(ARMEmitter::Size::i32Bit, TMP2, TMP1, 1);
+  LoadConstant(ARMEmitter::Size::i32Bit, SIG_B, 0x7FFD);
+  cmp(ARMEmitter::Size::i32Bit, TMP2, SIG_B);
+  (void)b(ARMEmitter::Condition::CC_HS, Slow);
+  ubfx(ARMEmitter::Size::i32Bit, TMP2, FCW_REG, 8, 2);
+  ubfx(ARMEmitter::Size::i32Bit, SE_B, FCW_REG, 10, 2);
+  // FCW_REG now holds the rounding control that moves this result away from zero: 1 (down) for a negative one,
+  // 2 (up) for a positive one.
+  lsr(ARMEmitter::Size::i32Bit, FCW_REG, SE_A, 15);
+  and_(ARMEmitter::Size::i32Bit, FCW_REG, FCW_REG, 1);
+  mov(ARMEmitter::Size::i32Bit, SIG_B, 2);
+  sub(ARMEmitter::Size::i32Bit, FCW_REG, SIG_B, FCW_REG);
+  cmp(ARMEmitter::Size::i32Bit, TMP2, 3);
+  (void)b(ARMEmitter::Condition::CC_NE, &Masked);
+
+  // 64-bit precision: the bits below are TMP3 whole.
+  (void)cbnz(ARMEmitter::Size::i32Bit, SE_B, &Directed80);
+  (void)tbz(TMP3, 63, &Pack);
+  adds(ARMEmitter::Size::i64Bit, SIG_A, SIG_A, 1);
+  (void)b(ARMEmitter::Condition::CC_CS, &Carry);
+  // Exactly half: back to even.
+  lsl(ARMEmitter::Size::i64Bit, TMP2, TMP3, 1);
+  (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &Pack);
+  bic(ARMEmitter::Size::i64Bit, SIG_A, SIG_A, 1);
+  (void)b(&Pack);
+  (void)Bind(&Directed80);
+  (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &Pack);
+  cmp(ARMEmitter::Size::i32Bit, SE_B, FCW_REG);
+  (void)b(ARMEmitter::Condition::CC_NE, &Pack);
+  adds(ARMEmitter::Size::i64Bit, SIG_A, SIG_A, 1);
+  (void)b(ARMEmitter::Condition::CC_CC, &Pack);
+  (void)Bind(&Carry);
+  LoadConstant(ARMEmitter::Size::i64Bit, SIG_A, 0x8000'0000'0000'0000ULL);
+  add(ARMEmitter::Size::i32Bit, TMP1, TMP1, 1);
+  (void)b(&Pack);
+
+  // 53 or 24-bit precision: the bits below the mask's become a sticky bit, then the mask's bits are rounded away.
+  (void)Bind(&Masked);
+  LoadConstant(ARMEmitter::Size::i64Bit, SIG_B, 0x7FF);
+  (void)tbnz(TMP2, 1, &MaskReady);
+  LoadConstant(ARMEmitter::Size::i64Bit, SIG_B, 0xFF'FFFF'FFFFULL);
+  (void)Bind(&MaskReady);
+  cmp(ARMEmitter::Size::i64Bit, TMP3, 0);
+  cset(ARMEmitter::Size::i64Bit, TMP3, ARMEmitter::Condition::CC_NE);
+  orr(ARMEmitter::Size::i64Bit, SIG_A, SIG_A, TMP3);
+  and_(ARMEmitter::Size::i64Bit, TMP2, SIG_A, SIG_B);
+  (void)cbnz(ARMEmitter::Size::i32Bit, SE_B, &MaskDirected);
+  add(ARMEmitter::Size::i64Bit, TMP3, SIG_B, 1);
+  lsr(ARMEmitter::Size::i64Bit, TMP3, TMP3, 1);
+  (void)b(&MaskAdd);
+  (void)Bind(&MaskDirected);
+  cmp(ARMEmitter::Size::i32Bit, SE_B, FCW_REG);
+  csel(ARMEmitter::Size::i64Bit, TMP3, SIG_B, ARMEmitter::Reg::zr, ARMEmitter::Condition::CC_EQ);
+  (void)Bind(&MaskAdd);
+  adds(ARMEmitter::Size::i64Bit, SIG_A, SIG_A, TMP3);
+  (void)b(ARMEmitter::Condition::CC_CC, &MaskNoCarry);
+  LoadConstant(ARMEmitter::Size::i64Bit, SIG_A, 0x8000'0000'0000'0000ULL);
+  add(ARMEmitter::Size::i32Bit, TMP1, TMP1, 1);
+  (void)Bind(&MaskNoCarry);
+  // Exactly half to nearest: the last kept bit goes too, back to even.
+  (void)cbnz(ARMEmitter::Size::i32Bit, SE_B, &MaskClear);
+  lsl(ARMEmitter::Size::i64Bit, TMP2, TMP2, 1);
+  add(ARMEmitter::Size::i64Bit, TMP3, SIG_B, 1);
+  cmp(ARMEmitter::Size::i64Bit, TMP2, TMP3);
+  (void)b(ARMEmitter::Condition::CC_NE, &MaskClear);
+  orr(ARMEmitter::Size::i64Bit, SIG_B, SIG_B, TMP3);
+  (void)Bind(&MaskClear);
+  bic(ARMEmitter::Size::i64Bit, SIG_A, SIG_A, SIG_B);
+
+  (void)Bind(&Pack);
+  and_(ARMEmitter::Size::i32Bit, SE_A, SE_A, 0x8000);
+  orr(ARMEmitter::Size::i32Bit, SE_A, SE_A, TMP1);
+  EmitF80ArithResult();
+}
+
+// The result is SIG_A with sign and exponent SE_A.
+void Dispatcher::EmitF80ArithResult() {
+  fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), SIG_A);
+  ins(ARMEmitter::SubRegSize::i16Bit, VTMP1, 4, SE_A);
+  EmitF80ArithLeave();
+  ret();
+}
+
+void Dispatcher::EmitF80AddInline(ARMEmitter::ForwardLabel* Slow, bool Sub) {
+  ARMEmitter::ForwardLabel SlowRestore, AZero, BZero, BothZero, ZeroResult, Result, Ordered, Swap, Subtract, SubtractGo, RoundA,
+    Round;
+
+  EmitF80ArithEnter(&SlowRestore);
+  if (Sub) {
+    eor(ARMEmitter::Size::i32Bit, SE_B, SE_B, 0x8000);
+  }
+  and_(ARMEmitter::Size::i32Bit, TMP1, SE_A, 0x7FFF);
+  and_(ARMEmitter::Size::i32Bit, TMP2, SE_B, 0x7FFF);
+  EmitF80ArithClassify(TMP1, SIG_A, &AZero, &SlowRestore);
+  EmitF80ArithClassify(TMP2, SIG_B, &BZero, &SlowRestore);
+
+  // Larger magnitude first.
+  cmp(ARMEmitter::Size::i32Bit, TMP1, TMP2);
+  (void)b(ARMEmitter::Condition::CC_LO, &Swap);
+  (void)b(ARMEmitter::Condition::CC_NE, &Ordered);
+  cmp(ARMEmitter::Size::i64Bit, SIG_A, SIG_B);
+  (void)b(ARMEmitter::Condition::CC_HS, &Ordered);
+  (void)Bind(&Swap);
+  mov(TMP3, SIG_A);
+  mov(SIG_A, SIG_B);
+  mov(SIG_B, TMP3);
+  mov(TMP3, SE_A);
+  mov(SE_A, SE_B);
+  mov(SE_B, TMP3);
+  mov(TMP3, TMP1);
+  mov(TMP1, TMP2);
+  mov(TMP2, TMP3);
+  (void)Bind(&Ordered);
+
+  // TMP2 = exponent difference; SIG_B = B's significand aligned, TMP3 = the bits shifted out of it.
+  sub(ARMEmitter::Size::i32Bit, TMP2, TMP1, TMP2);
+  cmp(ARMEmitter::Size::i32Bit, TMP2, 64);
+  (void)b(ARMEmitter::Condition::CC_HS, &SlowRestore);
+  neg(ARMEmitter::Size::i32Bit, TMP3, TMP2);
+  lslv(ARMEmitter::Size::i64Bit, TMP3, SIG_B, TMP3);
+  cmp(ARMEmitter::Size::i32Bit, TMP2, 0);
+  csel(ARMEmitter::Size::i64Bit, TMP3, ARMEmitter::Reg::zr, TMP3, ARMEmitter::Condition::CC_EQ);
+  lsrv(ARMEmitter::Size::i64Bit, SIG_B, SIG_B, TMP2);
+  eor(ARMEmitter::Size::i32Bit, SE_B, SE_B, SE_A);
+  (void)tbnz(SE_B, 15, &Subtract);
+
+  // Same signs: add, and on a carry shift right one, the bit shifted out on top of the others.
+  adds(ARMEmitter::Size::i64Bit, SIG_A, SIG_A, SIG_B);
+  (void)b(ARMEmitter::Condition::CC_CC, &Round);
+  cmp(ARMEmitter::Size::i64Bit, TMP3, 0);
+  cset(ARMEmitter::Size::i64Bit, TMP3, ARMEmitter::Condition::CC_NE);
+  orr(ARMEmitter::Size::i64Bit, TMP3, TMP3, SIG_A, ARMEmitter::ShiftType::LSL, 63);
+  lsr(ARMEmitter::Size::i64Bit, SIG_A, SIG_A, 1);
+  orr(ARMEmitter::Size::i64Bit, SIG_A, SIG_A, 0x8000'0000'0000'0000ULL);
+  add(ARMEmitter::Size::i32Bit, TMP1, TMP1, 1);
+  (void)b(&Round);
+
+  // Different signs: subtract 128 bits, then shift left until the integer bit is set.
+  (void)Bind(&Subtract);
+  (void)cbnz(ARMEmitter::Size::i32Bit, TMP2, &SubtractGo);
+  cmp(ARMEmitter::Size::i64Bit, SIG_A, SIG_B);
+  (void)b(ARMEmitter::Condition::CC_EQ, &ZeroResult);
+  (void)Bind(&SubtractGo);
+  negs(TMP3, TMP3);
+  sbc(ARMEmitter::Size::i64Bit, SIG_A, SIG_A, SIG_B);
+  (void)cbz(ARMEmitter::Size::i64Bit, SIG_A, &SlowRestore);
+  clz(ARMEmitter::Size::i64Bit, TMP2, SIG_A);
+  lslv(ARMEmitter::Size::i64Bit, SIG_A, SIG_A, TMP2);
+  lsr(ARMEmitter::Size::i64Bit, SIG_B, TMP3, 1);
+  eor(ARMEmitter::Size::i32Bit, SE_B, TMP2, 63);
+  lsrv(ARMEmitter::Size::i64Bit, SIG_B, SIG_B, SE_B);
+  orr(ARMEmitter::Size::i64Bit, SIG_A, SIG_A, SIG_B);
+  lslv(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP2);
+  sub(ARMEmitter::Size::i32Bit, TMP1, TMP1, TMP2);
+  (void)b(&Round);
+
+  // A is zero: B, rounded, unless B is zero too.
+  (void)Bind(&AZero);
+  EmitF80ArithClassify(TMP2, SIG_B, &BothZero, &SlowRestore);
+  mov(SIG_A, SIG_B);
+  mov(SE_A, SE_B);
+  mov(TMP1, TMP2);
+  (void)b(&RoundA);
+  // B is zero (A is not): A, rounded.
+  (void)Bind(&BZero);
+  (void)Bind(&RoundA);
+  mov(ARMEmitter::Size::i64Bit, TMP3, 0);
+  (void)b(&Round);
+
+  // Two zeros: of their sign if they share it, else +0 (-0 rounding down), as a difference of equals.
+  (void)Bind(&BothZero);
+  eor(ARMEmitter::Size::i32Bit, TMP3, SE_A, SE_B);
+  (void)tbz(TMP3, 15, &Result);
+  (void)Bind(&ZeroResult);
+  ubfx(ARMEmitter::Size::i32Bit, TMP3, FCW_REG, 10, 2);
+  cmp(ARMEmitter::Size::i32Bit, TMP3, 1);
+  cset(ARMEmitter::Size::i32Bit, SE_A, ARMEmitter::Condition::CC_EQ);
+  lsl(ARMEmitter::Size::i32Bit, SE_A, SE_A, 15);
+  mov(ARMEmitter::Size::i64Bit, SIG_A, 0);
+  (void)Bind(&Result);
+  EmitF80ArithResult();
+
+  (void)Bind(&Round);
+  EmitF80ArithRoundPack(&SlowRestore);
+
+  (void)Bind(&SlowRestore);
+  EmitF80ArithLeave();
+  (void)b(Slow);
+}
+
+void Dispatcher::EmitF80MulInline(ARMEmitter::ForwardLabel* Slow) {
+  ARMEmitter::ForwardLabel SlowRestore, AZero, Zero, Normalized;
+
+  EmitF80ArithEnter(&SlowRestore);
+  and_(ARMEmitter::Size::i32Bit, TMP1, SE_A, 0x7FFF);
+  and_(ARMEmitter::Size::i32Bit, TMP2, SE_B, 0x7FFF);
+  eor(ARMEmitter::Size::i32Bit, SE_A, SE_A, SE_B);
+  EmitF80ArithClassify(TMP1, SIG_A, &AZero, &SlowRestore);
+  EmitF80ArithClassify(TMP2, SIG_B, &Zero, &SlowRestore);
+
+  // Exponents add, less the bias; the 128-bit product of the significands has its top bit set or the one below.
+  add(ARMEmitter::Size::i32Bit, TMP1, TMP1, TMP2);
+  sub(ARMEmitter::Size::i32Bit, TMP1, TMP1, 0x3, true);
+  sub(ARMEmitter::Size::i32Bit, TMP1, TMP1, 0xFFE);
+  umulh(TMP2, SIG_A, SIG_B);
+  mul(ARMEmitter::Size::i64Bit, TMP3, SIG_A, SIG_B);
+  (void)tbnz(TMP2, 63, &Normalized);
+  sub(ARMEmitter::Size::i32Bit, TMP1, TMP1, 1);
+  extr(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, 63);
+  lsl(ARMEmitter::Size::i64Bit, TMP3, TMP3, 1);
+  (void)Bind(&Normalized);
+  mov(SIG_A, TMP2);
+  EmitF80ArithRoundPack(&SlowRestore);
+
+  // A zero times a zero or a normal value: a zero with the signs' product.
+  (void)Bind(&AZero);
+  EmitF80ArithClassify(TMP2, SIG_B, &Zero, &SlowRestore);
+  (void)Bind(&Zero);
+  and_(ARMEmitter::Size::i32Bit, SE_A, SE_A, 0x8000);
+  mov(ARMEmitter::Size::i64Bit, SIG_A, 0);
+  EmitF80ArithResult();
+
+  (void)Bind(&SlowRestore);
+  EmitF80ArithLeave();
+  (void)b(Slow);
 }
 
 void Dispatcher::EmitF64Sin() {
@@ -2662,12 +2952,24 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
 
     FillF80Result();
   } break;
+  case FABI_F80_I16_F80_F80_ADD:
+  case FABI_F80_I16_F80_F80_SUB:
+  case FABI_F80_I16_F80_F80_MUL:
   case FABI_F80_I16_F80_F80_PTR: {
     // Linux Reg/Win32 Reg:
     // tmp4 (x4/x13): FallbackHandler
     // x30: return
     // vtmp1 (v0/v16): vector source 1
     // vtmp2 (v1/v17): vector source 2
+    if (ABI != FABI_F80_I16_F80_F80_PTR) {
+      ARMEmitter::ForwardLabel Slow;
+      if (ABI == FABI_F80_I16_F80_F80_MUL) {
+        EmitF80MulInline(&Slow);
+      } else {
+        EmitF80AddInline(&Slow, ABI == FABI_F80_I16_F80_F80_SUB);
+      }
+      (void)Bind(&Slow);
+    }
     SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
 
     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));

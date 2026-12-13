@@ -31,6 +31,10 @@ enum FallbackABI {
   FABI_F64x2_F64_PTR,
   FABI_I32_I64_I64_V128_V128_I16,
   FABI_I32_V128_V128_I16,
+  // Called as FABI_F80_I16_F80_F80_PTR, with an inline path for common operands in front of the fallback.
+  FABI_F80_I16_F80_F80_ADD,
+  FABI_F80_I16_F80_F80_SUB,
+  FABI_F80_I16_F80_F80_MUL,
   FABI_UNKNOWN,
 };
 struct FallbackInfo {
