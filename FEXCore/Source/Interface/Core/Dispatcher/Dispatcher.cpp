@@ -915,6 +915,132 @@ void Dispatcher::EmitF64ToExtF80() {
   (void)Bind(&Done);
 }
 
+// fst/fstp m32/m64 without the softfloat call, for the common values: rounds the 80-bit value in VTMP1 into VTMP1.D
+// (or .S) exactly as extF80_to_f64 (extF80_to_f32) does under the FCW's rounding control, when the value is a zero or
+// has its integer bit set and an exponent for which softfloat_roundPack* takes its plain path. Those conversions
+// raise no flag FEX reports (only invalid, from NaNs). Anything else branches to Slow with TMP4 (the fallback) and
+// VTMP1 untouched. Only flag-free instructions are used: NZCV holds the guest's flags here.
+void Dispatcher::EmitExtF80ToF64Inline(ARMEmitter::ForwardLabel* Slow) {
+  ARMEmitter::ForwardLabel Zero, Directed, UpOrZero, Pack;
+
+  umov<ARMEmitter::SubRegSize::i64Bit>(TMP1, VTMP1, 0);
+  umov<ARMEmitter::SubRegSize::i16Bit>(TMP2, VTMP1, 4);
+  and_(ARMEmitter::Size::i32Bit, TMP3, TMP2, 0x7FFF);
+  (void)cbz(ARMEmitter::Size::i32Bit, TMP3, &Zero);
+  (void)tbz(TMP1, 63, Slow);
+  // TMP3 = exponent - 0x3C01, one less than the double's biased exponent; the plain path needs 0 <= TMP3 < 0x7FD.
+  sub(ARMEmitter::Size::i32Bit, TMP3, TMP3, 0x3, true);
+  sub(ARMEmitter::Size::i32Bit, TMP3, TMP3, 0xC01);
+  (void)tbnz(TMP3, 31, Slow);
+  sub(ARMEmitter::Size::i32Bit, TMP3, TMP3, 0x7FD);
+  (void)tbz(TMP3, 31, Slow);
+  add(ARMEmitter::Size::i32Bit, TMP3, TMP3, 0x7FD);
+
+  // The fast path is taken: TMP4 is free.
+  ldrh(TMP4.W(), STATE, offsetof(FEXCore::Core::CPUState, FCW));
+  ubfx(ARMEmitter::Size::i32Bit, TMP4, TMP4, 10, 2);
+  lsr(ARMEmitter::Size::i32Bit, TMP2, TMP2, 15);
+  lsl(ARMEmitter::Size::i64Bit, TMP3, TMP3, 52);
+  orr(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP2, ARMEmitter::ShiftType::LSL, 63);
+  and_(ARMEmitter::Size::i64Bit, TMP2, TMP1, 0x7FF);
+  lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, 11);
+  (void)cbnz(ARMEmitter::Size::i32Bit, TMP4, &Directed);
+  // Nearest even: up when the bits dropped are over half, or exactly half with an odd significand.
+  and_(ARMEmitter::Size::i64Bit, TMP4, TMP1, 1);
+  add(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4);
+  add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 0x3FF);
+  add(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSR, 11);
+  (void)b(&Pack);
+
+  (void)Bind(&Directed);
+  (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &Pack);
+  (void)tbnz(TMP4, 1, &UpOrZero);
+  // Down: only a negative value moves away from zero.
+  (void)tbz(TMP3, 63, &Pack);
+  add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
+  (void)b(&Pack);
+  (void)Bind(&UpOrZero);
+  (void)tbnz(TMP4, 0, &Pack);
+  // Up: only a positive value moves away from zero.
+  (void)tbnz(TMP3, 63, &Pack);
+  add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
+
+  (void)Bind(&Pack);
+  // The significand's integer bit adds the one missing from the exponent, and a carry out of rounding one more.
+  add(ARMEmitter::Size::i64Bit, TMP1, TMP3, TMP1);
+  fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP1);
+  ret();
+
+  (void)Bind(&Zero);
+  // Denormals and pseudo-denormals stay on softfloat.
+  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, Slow);
+  lsr(ARMEmitter::Size::i32Bit, TMP2, TMP2, 15);
+  lsl(ARMEmitter::Size::i64Bit, TMP1, TMP2, 63);
+  fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP1);
+  ret();
+}
+
+void Dispatcher::EmitExtF80ToF32Inline(ARMEmitter::ForwardLabel* Slow) {
+  ARMEmitter::ForwardLabel Zero, Directed, UpOrZero, Pack;
+
+  umov<ARMEmitter::SubRegSize::i64Bit>(TMP1, VTMP1, 0);
+  umov<ARMEmitter::SubRegSize::i16Bit>(TMP2, VTMP1, 4);
+  and_(ARMEmitter::Size::i32Bit, TMP3, TMP2, 0x7FFF);
+  (void)cbz(ARMEmitter::Size::i32Bit, TMP3, &Zero);
+  (void)tbz(TMP1, 63, Slow);
+  // TMP3 = exponent - 0x3F81, one less than the float's biased exponent; the plain path needs 0 <= TMP3 < 0xFD.
+  sub(ARMEmitter::Size::i32Bit, TMP3, TMP3, 0x3, true);
+  sub(ARMEmitter::Size::i32Bit, TMP3, TMP3, 0xF81);
+  (void)tbnz(TMP3, 31, Slow);
+  sub(ARMEmitter::Size::i32Bit, TMP3, TMP3, 0xFD);
+  (void)tbz(TMP3, 31, Slow);
+  add(ARMEmitter::Size::i32Bit, TMP3, TMP3, 0xFD);
+
+  // The fast path is taken: TMP4 is free.
+  ldrh(TMP4.W(), STATE, offsetof(FEXCore::Core::CPUState, FCW));
+  ubfx(ARMEmitter::Size::i32Bit, TMP4, TMP4, 10, 2);
+  lsr(ARMEmitter::Size::i32Bit, TMP2, TMP2, 15);
+  lsl(ARMEmitter::Size::i32Bit, TMP3, TMP3, 23);
+  orr(ARMEmitter::Size::i32Bit, TMP3, TMP3, TMP2, ARMEmitter::ShiftType::LSL, 31);
+  and_(ARMEmitter::Size::i64Bit, TMP2, TMP1, 0xFF'FFFF'FFFFULL);
+  lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, 40);
+  (void)cbnz(ARMEmitter::Size::i32Bit, TMP4, &Directed);
+  // Nearest even: up when the bits dropped are over half, or exactly half with an odd significand.
+  and_(ARMEmitter::Size::i64Bit, TMP4, TMP1, 1);
+  add(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4);
+  LoadConstant(ARMEmitter::Size::i64Bit, TMP4, 0x7F'FFFF'FFFFULL);
+  add(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4);
+  add(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSR, 40);
+  (void)b(&Pack);
+
+  (void)Bind(&Directed);
+  (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &Pack);
+  (void)tbnz(TMP4, 1, &UpOrZero);
+  // Down: only a negative value moves away from zero.
+  (void)tbz(TMP3, 31, &Pack);
+  add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
+  (void)b(&Pack);
+  (void)Bind(&UpOrZero);
+  (void)tbnz(TMP4, 0, &Pack);
+  // Up: only a positive value moves away from zero.
+  (void)tbnz(TMP3, 31, &Pack);
+  add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
+
+  (void)Bind(&Pack);
+  // The significand's integer bit adds the one missing from the exponent, and a carry out of rounding one more.
+  add(ARMEmitter::Size::i32Bit, TMP1, TMP3, TMP1);
+  fmov(ARMEmitter::Size::i32Bit, VTMP1.S(), TMP1);
+  ret();
+
+  (void)Bind(&Zero);
+  // Denormals and pseudo-denormals stay on softfloat.
+  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, Slow);
+  lsr(ARMEmitter::Size::i32Bit, TMP2, TMP2, 15);
+  lsl(ARMEmitter::Size::i32Bit, TMP1, TMP2, 31);
+  fmov(ARMEmitter::Size::i32Bit, VTMP1.S(), TMP1);
+  ret();
+}
+
 void Dispatcher::EmitF64Sin() {
   F64SinHandlerAddress = GetCursorAddress<uint64_t>();
 
@@ -2344,6 +2470,9 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
     // tmp4 (x4/x13): FallbackHandler
     // x30: return
     // vtmp1 (v0/v16): source
+    ARMEmitter::ForwardLabel Slow;
+    EmitExtF80ToF32Inline(&Slow);
+    (void)Bind(&Slow);
     SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
 
     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
@@ -2365,6 +2494,9 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
     // tmp4 (x4/x13): FallbackHandler
     // x30: return
     // vtmp1 (v0/v16): source
+    ARMEmitter::ForwardLabel Slow;
+    EmitExtF80ToF64Inline(&Slow);
+    (void)Bind(&Slow);
     SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
 
     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
