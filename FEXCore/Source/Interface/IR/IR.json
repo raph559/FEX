@@ -292,7 +292,8 @@
         "HasSideEffects": true,
         "Desc": ["A PAUSE in a spin loop whose next instruction reads the memory at Addr (a guest address).",
                  "A yield while the spin is young; once it has gone on for a while, waits for an event (WFE) after an",
-                 "exclusive load of the byte at Addr, unless that byte changed since the last look."]
+                 "exclusive load of the byte at Addr, unless that byte changed since the last look; once that byte",
+                 "has stayed the same for longer, sleeps on the host."]
       },
       "WFET GPR:$Upper, GPR:$Lower": {
         "HasSideEffects": true,

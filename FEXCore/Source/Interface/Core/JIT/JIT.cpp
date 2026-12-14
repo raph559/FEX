@@ -35,8 +35,11 @@ $end_info$
 #include <FEXCore/Utils/TypeDefines.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 
+#include <FEXCore/Utils/SpinWaitLock.h>
+
 #include <cstdio>
 #include <cstring>
+#include <time.h>
 #include <unistd.h>
 
 namespace {
@@ -75,6 +78,17 @@ static void PrintMsg(const char* Value) {
 
 static void PrintVectorValue(uint64_t Value, uint64_t ValueUpper) {
   LogMan::Msg::DFmt("Value: 0x{:016x}'{:016x}", ValueUpper, Value);
+}
+
+// SpinPause (MiscOps.cpp) in a spin whose byte has stayed the same for 200 microseconds: the thread sleeps for 50
+// microseconds, or 100 once the byte has stayed the same for 2 milliseconds, and so leaves its core. Neither the sleep
+// nor the way back to the next PAUSE is a gap between two PAUSEs that would start a new spin (PauseSleptAt).
+static void SpinPauseSleep(FEXCore::Core::CpuStateFrame* Frame) {
+  const uint64_t Frequency = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
+  const uint64_t Age = FEXCore::Utils::SpinWaitLock::GetCycleCounter() - Frame->PauseUnchangedSince;
+  const struct timespec Duration {0, Age < Frequency / 500 ? 50000 : 100000};
+  nanosleep(&Duration, nullptr);
+  Frame->PauseLastTick = Frame->PauseSleptAt = FEXCore::Utils::SpinWaitLock::GetCycleCounter();
 }
 } // namespace
 
@@ -674,11 +688,12 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
     Ptrs.ExitFunctionLink = reinterpret_cast<uintptr_t>(&Arm64JITCore::ExitFunctionLink);
     Ptrs.LUDIV = reinterpret_cast<uint64_t>(LUDIV);
     Ptrs.LDIV = reinterpret_cast<uint64_t>(LDIV);
+    Ptrs.SpinPauseSleep = reinterpret_cast<uint64_t>(SpinPauseSleep);
 
     // A host that runs this code itself gives the addresses it is to call FEX's functions at.
     for (auto* Function : {&Ptrs.PrintValue, &Ptrs.PrintVectorValue, &Ptrs.PrintMsgValue, &Ptrs.ThreadRemoveCodeEntryFromJIT,
                            &Ptrs.MonoBackpatcherWrite, &Ptrs.CPUIDFunction, &Ptrs.XCRFunction, &Ptrs.SyscallHandlerFunc,
-                           &Ptrs.ExitFunctionLink, &Ptrs.LUDIV, &Ptrs.LDIV}) {
+                           &Ptrs.ExitFunctionLink, &Ptrs.LUDIV, &Ptrs.LDIV, &Ptrs.SpinPauseSleep}) {
       *Function = JITMemory::HostCallable(*Function);
     }
   }

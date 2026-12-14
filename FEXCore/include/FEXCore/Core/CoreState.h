@@ -350,6 +350,7 @@ struct JITPointers {
   uint64_t MonoBackpatcherWrite {};
   uint64_t LUDIV {};
   uint64_t LDIV {};
+  uint64_t SpinPauseSleep {};
   uint64_t ThunkCallbackRet {};
 
   // Handles returning/calling ARM64EC code from the JIT, expects the target PC in TMP3
@@ -431,11 +432,14 @@ struct CpuStateFrame {
 
   InternalThreadState* Thread;
 
-  // An x86 spin loop's PAUSEs (the JIT's SpinPause): the cycle counter at the last one, when the spin began, and the
-  // byte the loop watches as last seen.
+  // An x86 spin loop's PAUSEs (the JIT's SpinPause): the cycle counter at the last one, when the spin began, the byte
+  // the loop watches as last seen, the cycle counter when it was last seen to change, and the one at the end of the
+  // last sleep.
   uint64_t PauseLastTick {};
   uint64_t PauseSpinStart {};
   uint64_t PauseWatched {};
+  uint64_t PauseUnchangedSince {};
+  uint64_t PauseSleptAt {};
 
 #ifdef ARCHITECTURE_arm64ec
   // Set by the kernel on ARM64EC whenever the JIT should cooperatively suspend running guest code.

@@ -502,7 +502,8 @@
         "Default": "true",
         "Desc": [
           "A PAUSE in a spin loop that has gone on for 20 microseconds waits for the memory the loop reads next to",
-          "change (an exclusive load and WFE) instead of spinning at full speed. Results are the same; only timing differs."
+          "change (an exclusive load and WFE) instead of spinning at full speed, and once that memory has stayed the",
+          "same for 200 microseconds sleeps for 50 to 100 microseconds. Results are the same; only timing differs."
         ]
       },
       "X87ReducedPrecisionLibraries": {

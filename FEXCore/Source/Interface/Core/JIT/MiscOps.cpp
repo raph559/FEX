@@ -333,11 +333,25 @@ DEF_OP(SpinPause) {
   // ends the wait, and the loop reads the memory again as it would have. A thread that waits for a whole frame (Feral's
   // GL ring) then leaves its core in a low-power state instead of spinning at full speed. A PAUSE more than GapTicks
   // after the last one starts a new spin.
+  // Once the byte has stayed the same for SleepTicks, a PAUSE sleeps on the host instead (Pointers.SpinPauseSleep, 50
+  // to 100 microseconds): a thread in WFE still runs as far as the scheduler knows, and the event stream ends each wait
+  // within microseconds, so a thread that waited for a whole frame kept its core all the same (Tomb Raider's main
+  // thread, 89-99% of a core with the WFE alone). Two threads that hand a turn back and forth make one long spin each,
+  // their PAUSEs microseconds apart, but the byte they watch changes at every turn: they never sleep. The way back
+  // from a sleep to the next PAUSE is not a gap that starts a new spin, up to AfterSleepTicks: under qemu it took 20 to
+  // 44 microseconds after one sleep in twenty, more than GapTicks, and each such sleep was then followed by 220
+  // microseconds of spinning. A byte that changed during the sleep ends the spin, so a wait that starts right after it
+  // is a new spin.
   const uint64_t Frequency = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
   const uint64_t GapTicks = std::max<uint64_t>(1, Frequency / 200000); // 5 microseconds
   const uint64_t SpinTicks = std::max<uint64_t>(1, Frequency / 50000); // 20 microseconds
+  const uint64_t SleepTicks = std::max<uint64_t>(1, Frequency / 5000); // 200 microseconds
+  const uint64_t AfterSleepTicks = std::max<uint64_t>(1, Frequency / 10000); // 100 microseconds
+  ARMEmitter::ForwardLabel Gap;
+  ARMEmitter::BackwardLabel SameSpin;
   ARMEmitter::ForwardLabel NewSpin;
   ARMEmitter::ForwardLabel Young;
+  ARMEmitter::ForwardLabel Sleep;
   ARMEmitter::ForwardLabel Changed;
   ARMEmitter::ForwardLabel Done;
 
@@ -347,7 +361,8 @@ DEF_OP(SpinPause) {
   sub(ARMEmitter::Size::i64Bit, TMP2, TMP1, TMP2);
   LoadConstant(ARMEmitter::Size::i64Bit, TMP3, GapTicks);
   cmp(ARMEmitter::Size::i64Bit, TMP2, TMP3);
-  (void)b(ARMEmitter::Condition::CC_HI, &NewSpin);
+  (void)b(ARMEmitter::Condition::CC_HI, &Gap);
+  (void)Bind(&SameSpin);
   ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseSpinStart));
   sub(ARMEmitter::Size::i64Bit, TMP2, TMP1, TMP2);
   LoadConstant(ARMEmitter::Size::i64Bit, TMP3, SpinTicks);
@@ -357,17 +372,63 @@ DEF_OP(SpinPause) {
   // A long spin: watch the byte.
   auto Memory = TranslateGuestAddress(GetReg(Op->Addr), TMP3, TMP4);
   ldaxr(ARMEmitter::SubRegSize::i8Bit, TMP2, Memory);
-  ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseWatched));
+  ldr(TMP3, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseWatched));
   str(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseWatched));
-  cmp(ARMEmitter::Size::i64Bit, TMP1, TMP2);
+  cmp(ARMEmitter::Size::i64Bit, TMP3, TMP2);
   (void)b(ARMEmitter::Condition::CC_NE, &Changed);
+  ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseUnchangedSince));
+  sub(ARMEmitter::Size::i64Bit, TMP2, TMP1, TMP2);
+  LoadConstant(ARMEmitter::Size::i64Bit, TMP3, SleepTicks);
+  cmp(ARMEmitter::Size::i64Bit, TMP2, TMP3);
+  (void)b(ARMEmitter::Condition::CC_HS, &Sleep);
   wfe();
-  (void)Bind(&Changed);
   clrex();
   (void)b(&Done);
 
+  (void)Bind(&Changed);
+  str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseUnchangedSince));
+  clrex();
+  (void)b(&Done);
+
+  // The byte has stayed the same for SleepTicks: sleep.
+  (void)Bind(&Sleep);
+  clrex();
+  PushDynamicRegs(TMP1);
+  SpillStaticRegs(TMP1);
+  mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, STATE.R());
+  ldr(ARMEmitter::XReg::x1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SpinPauseSleep));
+  if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+    GenerateIndirectRuntimeCall<void, void*>(ARMEmitter::Reg::r1);
+  } else {
+    blr(ARMEmitter::Reg::r1);
+  }
+  FillStaticRegs();
+  PopDynamicRegs();
+  // The byte changed while the thread slept: the spin is about to end, and its way out is no way back from a sleep.
+  auto Again = TranslateGuestAddress(GetReg(Op->Addr), TMP3, TMP4);
+  ldrb(TMP2.R(), Again.X(), 0);
+  ldr(TMP3, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseWatched));
+  cmp(ARMEmitter::Size::i64Bit, TMP3, TMP2);
+  (void)b(ARMEmitter::Condition::CC_EQ, &Done);
+  mrs(TMP1, ARMEmitter::SystemRegister::CNTVCT_EL0);
+  str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseUnchangedSince));
+  str(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseWatched));
+  str(ARMEmitter::XReg::zr, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseSleptAt));
+  (void)b(&Done);
+
+  // A gap since the last PAUSE (TMP2): a new spin, unless the last PAUSE slept and the gap is within AfterSleepTicks.
+  (void)Bind(&Gap);
+  sub(ARMEmitter::Size::i64Bit, TMP3, TMP1, TMP2);
+  ldr(TMP4, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseSleptAt));
+  cmp(ARMEmitter::Size::i64Bit, TMP3, TMP4);
+  (void)b(ARMEmitter::Condition::CC_NE, &NewSpin);
+  LoadConstant(ARMEmitter::Size::i64Bit, TMP3, AfterSleepTicks);
+  cmp(ARMEmitter::Size::i64Bit, TMP2, TMP3);
+  (void)b(ARMEmitter::Condition::CC_LS, &SameSpin);
+
   (void)Bind(&NewSpin);
   str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseSpinStart));
+  str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseUnchangedSince));
   (void)Bind(&Young);
   yield();
   (void)Bind(&Done);
