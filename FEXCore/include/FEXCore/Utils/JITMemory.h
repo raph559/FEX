@@ -28,9 +28,9 @@ enum : uint32_t {
 inline std::atomic<intptr_t> WriteDelta {0};
 
 // What FEX's compiler did, read by the host (0x4d46(4, &Stats)) to report it. The layout is the host's to read:
-// 64-bit counters, only ever added to: eight in version 1, ten from version 2.
+// 64-bit counters, only ever added to: eight in version 1, ten from version 2, twelve from version 3.
 struct CompilerStats {
-  std::atomic<uint64_t> Version {2};
+  std::atomic<uint64_t> Version {3};
   std::atomic<uint64_t> Compiled {};   // blocks compiled
   std::atomic<uint64_t> CompileNs {};  // time spent compiling them
   std::atomic<uint64_t> CodeBytes {};  // host code they took
@@ -40,6 +40,8 @@ struct CompilerStats {
   std::atomic<uint64_t> Spare {};       // times every thread was sent out of the older code buffers
   std::atomic<uint64_t> Recompiled {};  // blocks compiled at a RIP compiled before in this process
   std::atomic<uint64_t> RecompiledSame {}; // of those, compiled from the same bytes as last time
+  std::atomic<uint64_t> PauseSpins {};     // x86 PAUSE spins begun (SpinPause), counted a few at a time per thread
+  std::atomic<uint64_t> PauseSpinNs {};    // time in those that ended, from their first PAUSE to their last
 };
 inline CompilerStats Stats;
 inline std::atomic<uint32_t> HostMode {0};

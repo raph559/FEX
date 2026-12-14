@@ -351,6 +351,7 @@ struct JITPointers {
   uint64_t LUDIV {};
   uint64_t LDIV {};
   uint64_t SpinPauseSleep {};
+  uint64_t SpinPauseCount {};
   uint64_t ThunkCallbackRet {};
 
   // Handles returning/calling ARM64EC code from the JIT, expects the target PC in TMP3
@@ -440,6 +441,9 @@ struct CpuStateFrame {
   uint64_t PauseWatched {};
   uint64_t PauseUnchangedSince {};
   uint64_t PauseSleptAt {};
+  // Spins begun and cycle counter ticks spent in those that ended, not yet added to JITMemory::Stats.
+  uint64_t PauseSpins {};
+  uint64_t PauseSpinTicks {};
 
 #ifdef ARCHITECTURE_arm64ec
   // Set by the kernel on ARM64EC whenever the JIT should cooperatively suspend running guest code.

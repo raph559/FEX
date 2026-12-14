@@ -90,6 +90,15 @@ static void SpinPauseSleep(FEXCore::Core::CpuStateFrame* Frame) {
   nanosleep(&Duration, nullptr);
   Frame->PauseLastTick = Frame->PauseSleptAt = FEXCore::Utils::SpinWaitLock::GetCycleCounter();
 }
+
+// SpinPause (MiscOps.cpp) every SPIN_COUNT_BATCH spins begun: what the thread counted goes to the host's counters.
+static void SpinPauseCount(FEXCore::Core::CpuStateFrame* Frame) {
+  const uint64_t Frequency = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
+  FEXCore::JITMemory::Stats.PauseSpins.fetch_add(Frame->PauseSpins, std::memory_order_relaxed);
+  FEXCore::JITMemory::Stats.PauseSpinNs.fetch_add(Frequency >= 1000000 ? Frame->PauseSpinTicks * 1000 / (Frequency / 1000000) : 0,
+                                         std::memory_order_relaxed);
+  Frame->PauseSpins = Frame->PauseSpinTicks = 0;
+}
 } // namespace
 
 namespace FEXCore::CPU {
@@ -689,11 +698,13 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
     Ptrs.LUDIV = reinterpret_cast<uint64_t>(LUDIV);
     Ptrs.LDIV = reinterpret_cast<uint64_t>(LDIV);
     Ptrs.SpinPauseSleep = reinterpret_cast<uint64_t>(SpinPauseSleep);
+    Ptrs.SpinPauseCount = reinterpret_cast<uint64_t>(SpinPauseCount);
 
     // A host that runs this code itself gives the addresses it is to call FEX's functions at.
     for (auto* Function : {&Ptrs.PrintValue, &Ptrs.PrintVectorValue, &Ptrs.PrintMsgValue, &Ptrs.ThreadRemoveCodeEntryFromJIT,
                            &Ptrs.MonoBackpatcherWrite, &Ptrs.CPUIDFunction, &Ptrs.XCRFunction, &Ptrs.SyscallHandlerFunc,
-                           &Ptrs.ExitFunctionLink, &Ptrs.LUDIV, &Ptrs.LDIV, &Ptrs.SpinPauseSleep}) {
+                           &Ptrs.ExitFunctionLink, &Ptrs.LUDIV, &Ptrs.LDIV, &Ptrs.SpinPauseSleep,
+                           &Ptrs.SpinPauseCount}) {
       *Function = JITMemory::HostCallable(*Function);
     }
   }

@@ -427,8 +427,32 @@ DEF_OP(SpinPause) {
   (void)b(ARMEmitter::Condition::CC_LS, &SameSpin);
 
   (void)Bind(&NewSpin);
+  // The spin that ended at the last PAUSE (this one less the gap, TMP2) is counted; every 16 begun, the counts go to
+  // the host's (Pointers.SpinPauseCount), which reports how many spins a second and how long they last.
+  sub(ARMEmitter::Size::i64Bit, TMP3, TMP1, TMP2);
+  ldr(TMP4, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseSpinStart));
+  sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP4);
+  ldr(TMP4, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseSpinTicks));
+  add(ARMEmitter::Size::i64Bit, TMP4, TMP4, TMP3);
+  str(TMP4, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseSpinTicks));
+  ldr(TMP4, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseSpins));
+  add(ARMEmitter::Size::i64Bit, TMP4, TMP4, 1);
+  str(TMP4, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseSpins));
   str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseSpinStart));
   str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseUnchangedSince));
+  and_(ARMEmitter::Size::i64Bit, TMP4, TMP4, 15);
+  (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &Young);
+  PushDynamicRegs(TMP1);
+  SpillStaticRegs(TMP1);
+  mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, STATE.R());
+  ldr(ARMEmitter::XReg::x1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SpinPauseCount));
+  if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+    GenerateIndirectRuntimeCall<void, void*>(ARMEmitter::Reg::r1);
+  } else {
+    blr(ARMEmitter::Reg::r1);
+  }
+  FillStaticRegs();
+  PopDynamicRegs();
   (void)Bind(&Young);
   yield();
   (void)Bind(&Done);
