@@ -377,6 +377,28 @@ public:
     ReducedPrecisionMode = Reduced;
     X87ReducedPrecision = Reduced;
   }
+  // For a PAUSE about to be dispatched: the instruction after it whose memory the spin loop reads (ContextImpl's
+  // PauseWatchedAccess), or null.
+  void SetPauseWatch(FEXCore::X86Tables::DecodedOp Watch) {
+    PauseWatch = Watch;
+  }
+  // The memory operand of an instruction, the one a spin loop's PAUSE watches (SpinPause), or null.
+  static const X86Tables::DecodedOperand* WatchedOperand(X86Tables::DecodedOp Op) {
+    auto Mem = [](const X86Tables::DecodedOperand& O) {
+      return O.IsGPRIndirect() || O.IsGPRIndirectRelocation() || O.IsSIB() || O.IsSIBRelocation() || O.IsRIPRelative() ||
+             O.IsRIPRelativeRelocation();
+    };
+    // A literal is an address as a destination and an immediate as a source.
+    if (Mem(Op->Dest) || Op->Dest.IsLiteral() || Op->Dest.IsLiteralRelocation()) {
+      return &Op->Dest;
+    }
+    for (const auto& Src : Op->Src) {
+      if (Mem(Src)) {
+        return &Src;
+      }
+    }
+    return nullptr;
+  }
   void Finalize();
 
   // Dispatch builder functions
@@ -1347,6 +1369,9 @@ private:
   // move 64-bit atomics with that pair, and a double holds integers exactly up to 2^53 only.
   Ref X87FildInt64 {};
   uint64_t X87FildInt64Next {};
+  // The instruction a spin loop's PAUSE watches the memory of (SetPauseWatch).
+  FEXCore::X86Tables::DecodedOp PauseWatch {};
+  FEX_CONFIG_OPT(SpinPauseWait, SPINPAUSEWAIT);
 
   struct JumpTargetInfo {
     Ref BlockEntry;

@@ -17,6 +17,9 @@ $end_info$
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/Utils/EnumUtils.h>
+#include <FEXCore/Utils/SpinWaitLock.h>
+
+#include <algorithm>
 
 namespace FEXCore::CPU {
 
@@ -319,6 +322,55 @@ DEF_OP(RDRAND) {
 
 DEF_OP(Yield) {
   yield();
+}
+
+DEF_OP(SpinPause) {
+  auto Op = IROp->C<IR::IROp_SpinPause>();
+  // An x86 PAUSE in a spin loop, which a thread runs while it waits for another one. While the spin is young it is a
+  // yield, as a lone PAUSE is, so a handoff that comes within microseconds is seen as soon as before. Once the spin has
+  // gone on for SpinTicks, each PAUSE loads the byte the loop reads next with an exclusive load and waits for an event
+  // (WFE), unless the byte changed since the last look: another core's store to it, the event stream or an interrupt
+  // ends the wait, and the loop reads the memory again as it would have. A thread that waits for a whole frame (Feral's
+  // GL ring) then leaves its core in a low-power state instead of spinning at full speed. A PAUSE more than GapTicks
+  // after the last one starts a new spin.
+  const uint64_t Frequency = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
+  const uint64_t GapTicks = std::max<uint64_t>(1, Frequency / 200000); // 5 microseconds
+  const uint64_t SpinTicks = std::max<uint64_t>(1, Frequency / 50000); // 20 microseconds
+  ARMEmitter::ForwardLabel NewSpin;
+  ARMEmitter::ForwardLabel Young;
+  ARMEmitter::ForwardLabel Changed;
+  ARMEmitter::ForwardLabel Done;
+
+  mrs(TMP1, ARMEmitter::SystemRegister::CNTVCT_EL0);
+  ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseLastTick));
+  str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseLastTick));
+  sub(ARMEmitter::Size::i64Bit, TMP2, TMP1, TMP2);
+  LoadConstant(ARMEmitter::Size::i64Bit, TMP3, GapTicks);
+  cmp(ARMEmitter::Size::i64Bit, TMP2, TMP3);
+  (void)b(ARMEmitter::Condition::CC_HI, &NewSpin);
+  ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseSpinStart));
+  sub(ARMEmitter::Size::i64Bit, TMP2, TMP1, TMP2);
+  LoadConstant(ARMEmitter::Size::i64Bit, TMP3, SpinTicks);
+  cmp(ARMEmitter::Size::i64Bit, TMP2, TMP3);
+  (void)b(ARMEmitter::Condition::CC_LO, &Young);
+
+  // A long spin: watch the byte.
+  auto Memory = TranslateGuestAddress(GetReg(Op->Addr), TMP3, TMP4);
+  ldaxr(ARMEmitter::SubRegSize::i8Bit, TMP2, Memory);
+  ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseWatched));
+  str(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseWatched));
+  cmp(ARMEmitter::Size::i64Bit, TMP1, TMP2);
+  (void)b(ARMEmitter::Condition::CC_NE, &Changed);
+  wfe();
+  (void)Bind(&Changed);
+  clrex();
+  (void)b(&Done);
+
+  (void)Bind(&NewSpin);
+  str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, PauseSpinStart));
+  (void)Bind(&Young);
+  yield();
+  (void)Bind(&Done);
 }
 
 DEF_OP(MonoBackpatcherWrite) {

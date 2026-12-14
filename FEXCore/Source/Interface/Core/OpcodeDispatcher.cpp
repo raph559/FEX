@@ -1173,7 +1173,14 @@ void OpDispatchBuilder::XCHGOp(OpcodeArgs) {
       // If this instruction has a REP prefix then this is architecturally
       // defined to be a `PAUSE` instruction. On older processors this ends up
       // being a true `REP NOP` which is why they stuck this here.
-      _Yield();
+      const X86Tables::DecodedOperand* Watched = PauseWatch && SpinPauseWait() ? WatchedOperand(PauseWatch) : nullptr;
+      if (Watched) {
+        // A spin loop: once it has gone on for a while, wait for the memory its next access reads to change.
+        AddressMode A = DecodeAddress(PauseWatch, *Watched, MemoryAccessType::DEFAULT, true);
+        _SpinPause(LoadEffectiveAddress(this, A, GetGPROpSize(), true));
+      } else {
+        _Yield();
+      }
     }
     return;
   }

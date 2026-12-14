@@ -431,6 +431,12 @@ struct CpuStateFrame {
 
   InternalThreadState* Thread;
 
+  // An x86 spin loop's PAUSEs (the JIT's SpinPause): the cycle counter at the last one, when the spin began, and the
+  // byte the loop watches as last seen.
+  uint64_t PauseLastTick {};
+  uint64_t PauseSpinStart {};
+  uint64_t PauseWatched {};
+
 #ifdef ARCHITECTURE_arm64ec
   // Set by the kernel on ARM64EC whenever the JIT should cooperatively suspend running guest code.
   uint32_t SuspendDoorbell {};

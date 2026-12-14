@@ -288,6 +288,12 @@
         "Desc": ["This is a hint instruction that the CPU is likely to do a spin so it might want to pause to help out SMP",
                  "Can be implemented as a NOP if necessary"]
       },
+      "SpinPause GPR:$Addr": {
+        "HasSideEffects": true,
+        "Desc": ["A PAUSE in a spin loop whose next instruction reads the memory at Addr (a guest address).",
+                 "A yield while the spin is young; once it has gone on for a while, waits for an event (WFE) after an",
+                 "exclusive load of the byte at Addr, unless that byte changed since the last look."]
+      },
       "WFET GPR:$Upper, GPR:$Lower": {
         "HasSideEffects": true,
         "Desc": [
