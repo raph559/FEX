@@ -58,8 +58,12 @@ public:
   bool CheckIfCacheable(FEXCore::Core::InternalThreadState&, const uint8_t* InstStream, uint64_t PC, uint64_t MaxInst);
 
   void DecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, const uint8_t* InstStream, uint64_t PC, uint64_t MaxInst);
-  // The x87 table for the block about to be decoded: the double one for code that computes x87 in double.
-  void SetX87Reduced(bool Reduced);
+  // Whether the block just decoded computes x87 in double. A block picks its x87 table at its first x87 instruction
+  // (ContextImpl::X87ReducedFor), so a file is classified only once code of it that uses x87 is compiled; a block
+  // without x87 instructions answers false.
+  bool X87BlockReduced() const {
+    return X87Decision > 0;
+  }
 
   const DecodedBlockInformation* GetDecodedBlockInfo() const {
     return &BlockInfo;
@@ -92,6 +96,8 @@ private:
   FEXCore::Core::InternalThreadState* Thread;
   FEXCore::Context::ContextImpl* CTX;
   const FEXCore::HLE::SyscallOSABI OSABI {};
+  // -1 until the block being decoded meets an x87 instruction, then whether it computes x87 in double.
+  int8_t X87Decision {-1};
 
   FEX_CONFIG_OPT(EnableCodeCacheValidation, ENABLECODECACHEVALIDATION);
 

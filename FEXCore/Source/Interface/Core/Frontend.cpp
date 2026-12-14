@@ -89,9 +89,6 @@ Decoder::Decoder(FEXCore::Core::InternalThreadState* Thread)
   }
 }
 
-void Decoder::SetX87Reduced(bool Reduced) {
-  X87Table = Reduced ? &FEXCore::X86Tables::X87F64Ops : &FEXCore::X86Tables::X87F80Ops;
-}
 
 bool Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
   if (ExecutableRangeCacheDirty.load(std::memory_order_relaxed) &&
@@ -766,6 +763,11 @@ Decoder::DecodedBlockStatus Decoder::NormalOpHeader(const FEXCore::X86Tables::X8
     DecodeInst->Flags |= DecodeFlags::FLAG_DECODED_MODRM;
 
     uint16_t X87Op = ((Op - 0xD8) << 8) | ModRMByte;
+    if (X87Decision < 0) {
+      // The block's first x87 instruction: its file decides the precision of the whole block.
+      X87Decision = CTX->X87ReducedFor(Thread, EntryPoint);
+      X87Table = X87Decision ? &FEXCore::X86Tables::X87F64Ops : &FEXCore::X86Tables::X87F80Ops;
+    }
     return NormalOp(&(*X87Table)[X87Op], X87Op);
   } else if (Info->Type == FEXCore::X86Tables::TYPE_VEX_TABLE_PREFIX) {
     if (!VEXTable) {
@@ -1399,6 +1401,7 @@ void Decoder::DecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thre
 
   EntryPoint = PC;
   BlockInfo.EntryPoints = {PC};
+  X87Decision = -1;
 
   uint64_t TotalInstructions {};
 

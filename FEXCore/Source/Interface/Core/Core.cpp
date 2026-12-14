@@ -580,7 +580,10 @@ namespace {
 // A 32-bit shared library computes x87 in double when no instruction of its executable sections loads or stores an
 // 80-bit value (fld and fstp m80, fbld, fbstp) or saves or restores the FPU's environment or state (fldenv, fnstenv,
 // frstor, fnsave, fxsave, fxrstor, xsave and the rest): its values then only ever come from or go to floats, doubles
-// and integers, or stay on the stack. Its instructions are decoded one after the other, as a disassembler does.
+// and integers, or stay on the stack. Its instructions are decoded one after the other, as a disassembler does, up to
+// the first such instruction. And only where x87 is a real share of the code (X87MinPercent): the rule is for x87 audio
+// mixers and the like (FMOD Ex: 11.7%), not for the system libraries a program loads beside them (glib 0.1%).
+constexpr uint64_t X87MinPercent = 5;
 
 // Whether a one-byte opcode has a ModRM byte, and its immediate's size (z: 2 or 4 bytes by the operand size).
 bool X87ScanModRM1(uint8_t Op) {
@@ -648,10 +651,11 @@ int X87ScanImm0F(uint8_t Op, int Z) {
 
 // The length of the i386 instruction at P (N bytes left), 0 when it cannot be decoded; Kept says whether it keeps its
 // file at 80 bits.
-size_t X87ScanInstruction(const uint8_t* P, size_t N, bool* Kept) {
+size_t X87ScanInstruction(const uint8_t* P, size_t N, bool* Kept, bool* X87) {
   size_t i = 0;
   bool OpSize16 = false, Addr16 = false;
   *Kept = false;
+  *X87 = false;
   for (; i < N && i < 14; i++) {
     const uint8_t b = P[i];
     if (b == 0x66) {
@@ -744,6 +748,7 @@ size_t X87ScanInstruction(const uint8_t* P, size_t N, bool* Kept) {
     }
   }
   i += Imm;
+  *X87 = Map == 0 && Op >= 0xD8 && Op <= 0xDF;
   return i <= N ? i : 0;
 }
 
@@ -774,9 +779,10 @@ bool X87FileComputesInDouble(const fextl::string& Filename) {
       Library = false;
     }
   }
-  uint64_t Instructions = 0, Kept = 0;
+  uint64_t Instructions = 0, X87 = 0, KeptAt = 0;
+  bool Kept = false;
   fextl::vector<uint8_t> Code;
-  for (uint32_t k = 0; Library && SHOff && k < SHNum; k++) {
+  for (uint32_t k = 0; Library && !Kept && SHOff && k < SHNum; k++) {
     const uint64_t Header = SHOff + uint64_t {k} * SHEntSize;
     uint32_t SType {}, SFlags {}, SOffset {}, SSize {};
     if (!X87ScanRead(FD, Header + 4, &SType) || !X87ScanRead(FD, Header + 8, &SFlags) || !X87ScanRead(FD, Header + 16, &SOffset) ||
@@ -793,11 +799,16 @@ bool X87FileComputesInDouble(const fextl::string& Filename) {
       break;
     }
     for (size_t At = 0; At < SSize;) {
-      bool KeptHere;
-      const size_t Length = X87ScanInstruction(Code.data() + At, SSize - At, &KeptHere);
+      bool KeptHere, X87Here;
+      const size_t Length = X87ScanInstruction(Code.data() + At, SSize - At, &KeptHere, &X87Here);
+      if (KeptHere) {
+        Kept = true;
+        KeptAt = SOffset + At;
+        break;
+      }
       At += Length ? Length : 1;
       Instructions += Length != 0;
-      Kept += KeptHere;
+      X87 += X87Here;
     }
   }
   close(FD);
@@ -810,10 +821,17 @@ bool X87FileComputesInDouble(const fextl::string& Filename) {
     return false;
   }
   if (Kept) {
-    LogMan::Msg::IFmt("x87: {} keeps 80 bits: {} of its {} instructions move 80-bit values or the FPU state", Name, Kept, Instructions);
+    LogMan::Msg::IFmt("x87: {} keeps 80 bits: its instruction at file offset 0x{:x} moves an 80-bit value or the FPU state", Name, KeptAt);
     return false;
   }
-  LogMan::Msg::IFmt("x87: {} computes in double: none of its {} instructions moves an 80-bit value or the FPU state", Name, Instructions);
+  const double Share = Instructions ? 100.0 * X87 / Instructions : 0;
+  if (X87 * 100 < Instructions * X87MinPercent) {
+    LogMan::Msg::IFmt("x87: {} keeps 80 bits: x87 is {:.1f}% of its {} instructions, under the {}% the rule is for", Name, Share,
+                      Instructions, X87MinPercent);
+    return false;
+  }
+  LogMan::Msg::IFmt("x87: {} computes in double: x87 is {:.1f}% of its {} instructions and none moves an 80-bit value or the FPU state",
+                    Name, Share, Instructions);
   return true;
 }
 } // namespace
@@ -848,9 +866,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
   FEXCORE_PROFILE_SCOPED("GenerateIR");
 
   Thread->OpDispatcher->ResetWorkingList();
-  const bool X87Reduced = X87ReducedFor(Thread, GuestRIP);
-  Thread->FrontendDecoder->SetX87Reduced(X87Reduced);
-  Thread->OpDispatcher->SetX87Reduced(X87Reduced);
+  // 80 bits unless the decoder finds the block's file computes x87 in double, at the block's first x87 instruction.
+  Thread->OpDispatcher->SetX87Reduced(false);
 
   uint64_t TotalInstructions {0};
   uint64_t TotalInstructionsLength {0};
@@ -877,6 +894,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
     bool HadInvalidInst {false};
 
     Thread->FrontendDecoder->DecodeInstructionsAtEntry(Thread, GuestCode, GuestRIP, MaxInst);
+    Thread->OpDispatcher->SetX87Reduced(Thread->FrontendDecoder->X87BlockReduced());
 
     auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
     auto CodeBlocks = &BlockInfo->Blocks;

@@ -507,6 +507,11 @@ public:
     return Config.MonoHacks && MonoDetected;
   }
 
+  // Whether the code at GuestRIP computes x87 in double: under X87ReducedPrecision all of it, under
+  // X87ReducedPrecisionLibraries the code of 32-bit shared libraries the file rule lets (X87FileComputesInDouble).
+  // The decoder asks at a block's first x87 instruction.
+  bool X87ReducedFor(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
+
 protected:
   void UpdateAtomicTSOEmulationConfig() {
     if (SupportsHardwareTSO) {
@@ -541,9 +546,6 @@ private:
 
   std::shared_mutex CustomIRMutex;
 
-  // Whether the code at GuestRIP computes x87 in double: under X87ReducedPrecision all of it, under
-  // X87ReducedPrecisionLibraries the code of 32-bit shared libraries the file rule lets (X87FileComputesInDouble).
-  bool X87ReducedFor(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
   std::mutex X87FileModesMutex;
   fextl::unordered_map<fextl::string, bool> X87FileModes;
   std::atomic<bool> HasCustomIRHandlers {};
