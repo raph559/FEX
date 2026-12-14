@@ -250,8 +250,6 @@ int MemAllocator32Bit::Munmap(void* addr, size_t length) {
   uintptr_t Addr = reinterpret_cast<uintptr_t>(addr);
   uintptr_t PageAddr = Addr >> FEXCore::Utils::FEX_PAGE_SHIFT;
 
-  uintptr_t PageEnd = PageAddr + PagesLength;
-
   // Both Addr and length must be page aligned
   if (Addr & ~FEXCore::Utils::FEX_PAGE_MASK) {
     return -EINVAL;
@@ -271,19 +269,13 @@ int MemAllocator32Bit::Munmap(void* addr, size_t length) {
     return 0;
   }
 
-  while (PageAddr != PageEnd) {
-    // Always pass to munmap, it may be something allocated we aren't tracking
-    int Result = ::munmap(reinterpret_cast<void*>(PageAddr << FEXCore::Utils::FEX_PAGE_SHIFT), FEXCore::Utils::FEX_PAGE_SIZE);
-    if (Result != 0) {
-      return -errno;
-    }
-
-    if (MappedPages.test(PageAddr)) {
-      MappedPages.reset(PageAddr);
-    }
-
-    ++PageAddr;
+  // Always pass to munmap, it may be something allocated we aren't tracking. One call for the whole range: the kernel
+  // unmaps what is mapped in it and skips the rest. A call for each page made freeing a 1 MiB block 256 system calls.
+  int Result = ::munmap(addr, PagesLength << FEXCore::Utils::FEX_PAGE_SHIFT);
+  if (Result != 0) {
+    return -errno;
   }
+  SetFreePages(PageAddr, PagesLength);
 
   return 0;
 }
