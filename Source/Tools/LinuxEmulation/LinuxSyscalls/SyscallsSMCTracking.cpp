@@ -253,6 +253,15 @@ SyscallHandler::LookupExecutableFileSection(FEXCore::Core::InternalThreadState* 
   return BuildSectionInfo(*Entry.Resource, MappingBaseAddr, Entry.Length);
 }
 
+fextl::string SyscallHandler::LookupMappedFilename(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddr) {
+  auto lk = FEXCore::GuardSignalDeferringSection<std::shared_lock>(VMATracking.Mutex, Thread);
+  auto EntryIt = VMATracking.FindVMAEntry(GuestAddr);
+  if (EntryIt == VMATracking.VMAs.end() || !EntryIt->second.Resource) {
+    return {};
+  }
+  return EntryIt->second.Resource->Filename;
+}
+
 void SyscallHandler::DescribeGuestAddress(uint64_t GuestAddr, char* Out, size_t Size) {
   Out[0] = 0;
   // Called from a signal handler: a thread that faulted while holding the lock gets no name rather than a deadlock.

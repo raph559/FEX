@@ -315,6 +315,7 @@ public:
   LookupExecutableFileSection(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddr) final override;
 
   // " (file+offset from its load address)" for a guest address in a mapped file, else "". Safe in a signal handler.
+  fextl::string LookupMappedFilename(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddr) final override;
   void DescribeGuestAddress(uint64_t GuestAddr, char* Out, size_t Size);
 
   void TriggerGuestLibWrapperCodeCacheLoad(FEXCore::Core::InternalThreadState&, uint64_t AnyAddr);

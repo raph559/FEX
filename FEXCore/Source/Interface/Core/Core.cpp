@@ -825,11 +825,12 @@ bool ContextImpl::X87ReducedFor(FEXCore::Core::InternalThreadState* Thread, uint
   if (!Config.x87ReducedPrecisionLibraries() || Config.Is64BitMode() || !SyscallHandler) {
     return false;
   }
-  auto Section = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
-  if (!Section || Section->FileInfo.Filename.empty()) {
+  // Any file mapping: a library need not be executable to be mapped, and the ones games bundle often are not (FEX
+  // keeps the code cache's ExecutableFileInfo for executable files only).
+  const fextl::string Filename = SyscallHandler->LookupMappedFilename(Thread, GuestRIP);
+  if (Filename.empty()) {
     return false; // code with no file stays at 80 bits
   }
-  const fextl::string& Filename = Section->FileInfo.Filename;
   {
     std::lock_guard lk(X87FileModesMutex);
     auto It = X87FileModes.find(Filename);
