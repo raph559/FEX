@@ -512,6 +512,10 @@ protected:
   uint64_t Entry {};
   bool SupportsTSOImm9 {};
 
+public:
+  // The block computes x87 in double (OpDispatchBuilder::SetX87Reduced), for the x87 stack pass.
+  bool X87ReducedPrecision {};
+
 private:
   void ResetWorkingList();
 };

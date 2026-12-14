@@ -575,11 +575,281 @@ bool ContextImpl::CheckIfBlockIsCacheable(FEXCore::Core::InternalThreadState& Th
   return Thread.FrontendDecoder->CheckIfCacheable(Thread, reinterpret_cast<const uint8_t*>(GuestRIP), GuestRIP, MaxInst);
 }
 
+namespace {
+// ---- The file rule for X87ReducedPrecisionLibraries ----
+// A 32-bit shared library computes x87 in double when no instruction of its executable sections loads or stores an
+// 80-bit value (fld and fstp m80, fbld, fbstp) or saves or restores the FPU's environment or state (fldenv, fnstenv,
+// frstor, fnsave, fxsave, fxrstor, xsave and the rest): its values then only ever come from or go to floats, doubles
+// and integers, or stay on the stack. Its instructions are decoded one after the other, as a disassembler does.
+
+// Whether a one-byte opcode has a ModRM byte, and its immediate's size (z: 2 or 4 bytes by the operand size).
+bool X87ScanModRM1(uint8_t Op) {
+  if (Op < 0x40) {
+    return (Op & 7) < 4;
+  }
+  return Op == 0x62 || Op == 0x63 || Op == 0x69 || Op == 0x6B || (Op >= 0x80 && Op <= 0x8F) || Op == 0xC0 || Op == 0xC1 ||
+         (Op >= 0xC4 && Op <= 0xC7) || (Op >= 0xD0 && Op <= 0xD3) || (Op >= 0xD8 && Op <= 0xDF) || Op == 0xF6 || Op == 0xF7 ||
+         Op == 0xFE || Op == 0xFF;
+}
+
+int X87ScanImm1(uint8_t Op, int Z, bool Addr16) {
+  if (Op < 0x40) {
+    return (Op & 7) == 4 ? 1 : (Op & 7) == 5 ? Z : 0;
+  }
+  switch (Op) {
+  case 0x68:
+  case 0x69:
+  case 0x81:
+  case 0xA9:
+  case 0xC7:
+  case 0xE8:
+  case 0xE9: return Z;
+  case 0x6A:
+  case 0x6B:
+  case 0x80:
+  case 0x82:
+  case 0x83:
+  case 0xA8:
+  case 0xC0:
+  case 0xC1:
+  case 0xC6:
+  case 0xCD:
+  case 0xD4:
+  case 0xD5:
+  case 0xEB: return 1;
+  case 0x9A:
+  case 0xEA: return Z + 2;
+  case 0xA0:
+  case 0xA1:
+  case 0xA2:
+  case 0xA3: return Addr16 ? 2 : 4;
+  case 0xC2:
+  case 0xCA: return 2;
+  case 0xC8: return 3;
+  default: break;
+  }
+  if ((Op >= 0x70 && Op <= 0x7F) || (Op >= 0xB0 && Op <= 0xB7) || (Op >= 0xE0 && Op <= 0xE7)) {
+    return 1;
+  }
+  return Op >= 0xB8 && Op <= 0xBF ? Z : 0;
+}
+
+bool X87ScanModRM0F(uint8_t Op) {
+  return !((Op >= 0x05 && Op <= 0x09) || Op == 0x0B || Op == 0x0E || (Op >= 0x30 && Op <= 0x37) || Op == 0x77 ||
+           (Op >= 0x80 && Op <= 0x8F) || (Op >= 0xA0 && Op <= 0xA2) || (Op >= 0xA8 && Op <= 0xAA) || (Op >= 0xC8 && Op <= 0xCF));
+}
+
+int X87ScanImm0F(uint8_t Op, int Z) {
+  if (Op >= 0x80 && Op <= 0x8F) {
+    return Z;
+  }
+  return (Op >= 0x70 && Op <= 0x73) || Op == 0xA4 || Op == 0xAC || Op == 0xBA || Op == 0xC2 || (Op >= 0xC4 && Op <= 0xC6) ? 1 : 0;
+}
+
+// The length of the i386 instruction at P (N bytes left), 0 when it cannot be decoded; Kept says whether it keeps its
+// file at 80 bits.
+size_t X87ScanInstruction(const uint8_t* P, size_t N, bool* Kept) {
+  size_t i = 0;
+  bool OpSize16 = false, Addr16 = false;
+  *Kept = false;
+  for (; i < N && i < 14; i++) {
+    const uint8_t b = P[i];
+    if (b == 0x66) {
+      OpSize16 = true;
+    } else if (b == 0x67) {
+      Addr16 = true;
+    } else if (!(b == 0xF0 || b == 0xF2 || b == 0xF3 || b == 0x2E || b == 0x36 || b == 0x3E || b == 0x26 || b == 0x64 || b == 0x65)) {
+      break;
+    }
+  }
+  if (i >= N) {
+    return 0;
+  }
+  const int Z = OpSize16 ? 2 : 4;
+  int Map = 0, Imm = 0;
+  bool HasModRM = false;
+  uint8_t Op = P[i++];
+  if (Op == 0x0F) {
+    if (i >= N) {
+      return 0;
+    }
+    Op = P[i++];
+    if (Op == 0x38 || Op == 0x3A) {
+      Map = Op == 0x38 ? 2 : 3;
+      if (i >= N) {
+        return 0;
+      }
+      Op = P[i++];
+      HasModRM = true;
+      Imm = Map == 3;
+    } else {
+      Map = 1;
+      HasModRM = X87ScanModRM0F(Op);
+      Imm = X87ScanImm0F(Op, Z);
+    }
+  } else if ((Op == 0xC4 || Op == 0xC5) && i < N && (P[i] & 0xC0) == 0xC0) {
+    // VEX: map 0F for C5, the one it names for C4, then an opcode, a ModRM but for vzeroupper, an imm8 for map 0F3A and
+    // the opcodes that have one in map 0F.
+    int VexMap = 1;
+    if (Op == 0xC4) {
+      if (i + 1 >= N) {
+        return 0;
+      }
+      VexMap = P[i] & 0x1F;
+      i += 2;
+    } else {
+      i += 1;
+    }
+    if (i >= N) {
+      return 0;
+    }
+    Op = P[i++];
+    Map = VexMap == 2 ? 2 : VexMap == 3 ? 3 : 1;
+    HasModRM = !(Map == 1 && Op == 0x77);
+    Imm = Map == 3 ? 1 : (Map == 1 && !(Op >= 0x80 && Op <= 0x8F)) ? X87ScanImm0F(Op, Z) : 0;
+  } else {
+    HasModRM = X87ScanModRM1(Op);
+    Imm = X87ScanImm1(Op, Z, Addr16);
+  }
+  if (HasModRM) {
+    if (i >= N) {
+      return 0;
+    }
+    const uint8_t M = P[i++];
+    const int Mod = M >> 6, Reg = (M >> 3) & 7, Rm = M & 7;
+    if (Addr16) {
+      i += (Mod == 0 && Rm == 6) ? 2 : Mod == 1 ? 1 : Mod == 2 ? 2 : 0;
+    } else {
+      if (Mod != 3 && Rm == 4) {
+        if (i >= N) {
+          return 0;
+        }
+        const uint8_t Sib = P[i++];
+        if (Mod == 0 && (Sib & 7) == 5) {
+          i += 4;
+        }
+      }
+      i += (Mod == 0 && Rm == 5) ? 4 : Mod == 1 ? 1 : Mod == 2 ? 4 : 0;
+    }
+    if (Map == 0 && (Op == 0xF6 || Op == 0xF7) && Reg <= 1) {
+      Imm = Op == 0xF6 ? 1 : Z;
+    }
+    if (Map == 1 && Op == 0x0F) {
+      Imm = 1; // 3DNow!: an opcode byte after the operands
+    }
+    if (Mod != 3) {
+      *Kept = (Map == 0 && Op == 0xDB && (Reg == 5 || Reg == 7)) || (Map == 0 && Op == 0xDF && (Reg == 4 || Reg == 6)) ||
+              (Map == 0 && (Op == 0xD9 || Op == 0xDD) && (Reg == 4 || Reg == 6)) ||
+              (Map == 1 && Op == 0xAE && (Reg <= 1 || Reg == 4 || Reg == 5 || Reg == 6)) || (Map == 1 && Op == 0xC7 && Reg >= 3 && Reg <= 5);
+    }
+  }
+  i += Imm;
+  return i <= N ? i : 0;
+}
+
+template<typename T>
+bool X87ScanRead(int FD, uint64_t Offset, T* Out) {
+  return pread(FD, Out, sizeof(T), Offset) == static_cast<ssize_t>(sizeof(T));
+}
+
+// The rule for one file, logged: true to compute in double.
+bool X87FileComputesInDouble(const fextl::string& Filename) {
+  const auto Slash = Filename.find_last_of('/');
+  const auto Name = Slash == fextl::string::npos ? Filename : Filename.substr(Slash + 1);
+  int FD = open(Filename.c_str(), O_RDONLY | O_CLOEXEC);
+  if (FD < 0) {
+    LogMan::Msg::IFmt("x87: {} keeps 80 bits: its file cannot be read", Name);
+    return false;
+  }
+  uint8_t Ident[16] {};
+  uint16_t Type {}, PHEntSize {}, PHNum {}, SHEntSize {}, SHNum {};
+  uint32_t PHOff {}, SHOff {};
+  bool Ok = X87ScanRead(FD, 0, &Ident) && !memcmp(Ident, "\177ELF", 4) && Ident[4] == 1 && X87ScanRead(FD, 16, &Type) &&
+            X87ScanRead(FD, 28, &PHOff) && X87ScanRead(FD, 32, &SHOff) && X87ScanRead(FD, 42, &PHEntSize) && X87ScanRead(FD, 44, &PHNum) &&
+            X87ScanRead(FD, 46, &SHEntSize) && X87ScanRead(FD, 48, &SHNum);
+  bool Library = Ok && Type == 3; // ET_DYN without an interpreter: not a program
+  for (uint32_t k = 0; Library && k < PHNum; k++) {
+    uint32_t PType {};
+    if (!X87ScanRead(FD, PHOff + uint64_t {k} * PHEntSize, &PType) || PType == 3 /* PT_INTERP */) {
+      Library = false;
+    }
+  }
+  uint64_t Instructions = 0, Kept = 0;
+  fextl::vector<uint8_t> Code;
+  for (uint32_t k = 0; Library && SHOff && k < SHNum; k++) {
+    const uint64_t Header = SHOff + uint64_t {k} * SHEntSize;
+    uint32_t SType {}, SFlags {}, SOffset {}, SSize {};
+    if (!X87ScanRead(FD, Header + 4, &SType) || !X87ScanRead(FD, Header + 8, &SFlags) || !X87ScanRead(FD, Header + 16, &SOffset) ||
+        !X87ScanRead(FD, Header + 20, &SSize)) {
+      Ok = false;
+      break;
+    }
+    if (SType != 1 /* PROGBITS */ || !(SFlags & 4) /* EXECINSTR */ || !SSize) {
+      continue;
+    }
+    Code.resize(SSize);
+    if (pread(FD, Code.data(), SSize, SOffset) != static_cast<ssize_t>(SSize)) {
+      Ok = false;
+      break;
+    }
+    for (size_t At = 0; At < SSize;) {
+      bool KeptHere;
+      const size_t Length = X87ScanInstruction(Code.data() + At, SSize - At, &KeptHere);
+      At += Length ? Length : 1;
+      Instructions += Length != 0;
+      Kept += KeptHere;
+    }
+  }
+  close(FD);
+  if (!Ok) {
+    LogMan::Msg::IFmt("x87: {} keeps 80 bits: its ELF headers cannot be read", Name);
+    return false;
+  }
+  if (!Library) {
+    LogMan::Msg::IFmt("x87: {} keeps 80 bits: it is a program, not a shared library", Name);
+    return false;
+  }
+  if (Kept) {
+    LogMan::Msg::IFmt("x87: {} keeps 80 bits: {} of its {} instructions move 80-bit values or the FPU state", Name, Kept, Instructions);
+    return false;
+  }
+  LogMan::Msg::IFmt("x87: {} computes in double: none of its {} instructions moves an 80-bit value or the FPU state", Name, Instructions);
+  return true;
+}
+} // namespace
+
+bool ContextImpl::X87ReducedFor(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP) {
+  if (Config.x87ReducedPrecision()) {
+    return true;
+  }
+  if (!Config.x87ReducedPrecisionLibraries() || Config.Is64BitMode() || !SyscallHandler) {
+    return false;
+  }
+  auto Section = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
+  if (!Section || Section->FileInfo.Filename.empty()) {
+    return false; // code with no file stays at 80 bits
+  }
+  const fextl::string& Filename = Section->FileInfo.Filename;
+  {
+    std::lock_guard lk(X87FileModesMutex);
+    auto It = X87FileModes.find(Filename);
+    if (It != X87FileModes.end()) {
+      return It->second;
+    }
+  }
+  const bool Reduced = X87FileComputesInDouble(Filename);
+  std::lock_guard lk(X87FileModesMutex);
+  return X87FileModes.emplace(Filename, Reduced).first->second;
+}
+
 ContextImpl::GenerateIRResult
 ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, bool ExtendedDebugInfo, uint64_t MaxInst) {
   FEXCORE_PROFILE_SCOPED("GenerateIR");
 
   Thread->OpDispatcher->ResetWorkingList();
+  const bool X87Reduced = X87ReducedFor(Thread, GuestRIP);
+  Thread->FrontendDecoder->SetX87Reduced(X87Reduced);
+  Thread->OpDispatcher->SetX87Reduced(X87Reduced);
 
   uint64_t TotalInstructions {0};
   uint64_t TotalInstructionsLength {0};

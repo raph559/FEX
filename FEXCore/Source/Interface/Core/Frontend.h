@@ -58,6 +58,8 @@ public:
   bool CheckIfCacheable(FEXCore::Core::InternalThreadState&, const uint8_t* InstStream, uint64_t PC, uint64_t MaxInst);
 
   void DecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, const uint8_t* InstStream, uint64_t PC, uint64_t MaxInst);
+  // The x87 table for the block about to be decoded: the double one for code that computes x87 in double.
+  void SetX87Reduced(bool Reduced);
 
   const DecodedBlockInformation* GetDecodedBlockInfo() const {
     return &BlockInfo;

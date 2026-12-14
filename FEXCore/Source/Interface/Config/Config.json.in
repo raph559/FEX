@@ -497,6 +497,14 @@
           "Emulates X87 floating point using 64-bit precision. This reduces emulation accuracy and may result in rendering bugs."
         ]
       },
+      "X87ReducedPrecisionLibraries": {
+        "Type": "bool",
+        "Default": "true",
+        "Desc": [
+          "Emulates X87 floating point using 64-bit precision in the code of 32-bit shared libraries that never load or",
+          "store an 80-bit value nor save or restore the FPU state. All other code keeps 80-bit precision."
+        ]
+      },
       "StallProcess": {
         "Type": "bool",
         "Default": "false",

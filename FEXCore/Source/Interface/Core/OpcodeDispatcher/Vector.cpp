@@ -3119,11 +3119,11 @@ void OpDispatchBuilder::SaveX87State(OpcodeArgs, Ref MemBase) {
   // x87 registers are stored rotated depending on the current TOP.
   Ref Top = GetX87Top();
   auto SevenConst = Constant(7);
-  const auto LoadSize = ReducedPrecisionMode ? OpSize::i64Bit : OpSize::i128Bit;
+  const auto LoadSize = X87StateReduced ? OpSize::i64Bit : OpSize::i128Bit;
 
   for (uint32_t i = 0; i < Core::CPUState::NUM_MMS; ++i) {
     Ref data = _LoadContextFPRIndexed(Top, LoadSize, MMBaseOffset(), IR::OpSizeToSize(OpSize::i128Bit));
-    if (ReducedPrecisionMode) {
+    if (X87StateReduced) {
       data = _F80CVTTo(data, OpSize::i64Bit);
     }
     _StoreMemFPR(OpSize::i128Bit, data, MemBase, Constant(16 * i + 32), OpSize::i8Bit, MemOffsetType::SXTX, 1);

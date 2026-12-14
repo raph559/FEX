@@ -366,6 +366,7 @@ public:
     FEX_CONFIG_OPT(BlockJITNaming, BLOCKJITNAMING);
     FEX_CONFIG_OPT(GDBSymbols, GDBSYMBOLS);
     FEX_CONFIG_OPT(x87ReducedPrecision, X87REDUCEDPRECISION);
+    FEX_CONFIG_OPT(x87ReducedPrecisionLibraries, X87REDUCEDPRECISIONLIBRARIES);
     FEX_CONFIG_OPT(DisableTelemetry, DISABLETELEMETRY);
     FEX_CONFIG_OPT(DisableVixlIndirectCalls, DISABLE_VIXL_INDIRECT_RUNTIME_CALLS);
     FEX_CONFIG_OPT(SmallTSCScale, SMALLTSCSCALE);
@@ -539,6 +540,12 @@ private:
   FEX_CONFIG_OPT(AppFilename, APP_FILENAME);
 
   std::shared_mutex CustomIRMutex;
+
+  // Whether the code at GuestRIP computes x87 in double: under X87ReducedPrecision all of it, under
+  // X87ReducedPrecisionLibraries the code of 32-bit shared libraries the file rule lets (X87FileComputesInDouble).
+  bool X87ReducedFor(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
+  std::mutex X87FileModesMutex;
+  fextl::unordered_map<fextl::string, bool> X87FileModes;
   std::atomic<bool> HasCustomIRHandlers {};
   struct CustomIRHandlerEntry final {
     CustomIREntrypointHandler Handler;

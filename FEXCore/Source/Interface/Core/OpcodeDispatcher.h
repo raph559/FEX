@@ -146,6 +146,7 @@ public:
   }
 
   void StartNewBlock() {
+    X87FildInt64 = nullptr;
     // If we loaded flags but didn't change them, invalidate the cached copy and move on.
     // Changes get stored out by CalculateDeferredFlags.
     CachedNZCV = nullptr;
@@ -371,6 +372,11 @@ public:
 
   void BeginFunction(uint64_t RIP, const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks, uint32_t NumInstructions,
                      bool Is64BitMode, bool MonoBackpatcherBlock);
+  // Whether the block about to be dispatched computes x87 in double (ContextImpl::X87ReducedFor).
+  void SetX87Reduced(bool Reduced) {
+    ReducedPrecisionMode = Reduced;
+    X87ReducedPrecision = Reduced;
+  }
   void Finalize();
 
   // Dispatch builder functions
@@ -1333,7 +1339,14 @@ protected:
   }
 
 private:
-  FEX_CONFIG_OPT(ReducedPrecisionMode, X87REDUCEDPRECISION);
+  // x87 computed in double in this block; the CPU state holds the x87 registers as doubles only under
+  // X87ReducedPrecision (X87StateReduced), and as 80-bit values between blocks otherwise.
+  bool ReducedPrecisionMode {};
+  FEX_CONFIG_OPT(X87StateReduced, X87REDUCEDPRECISION);
+  // In double, the 64-bit integer a fild m64 loaded, which the fistp m64 right after it stores as it is: compilers
+  // move 64-bit atomics with that pair, and a double holds integers exactly up to 2^53 only.
+  Ref X87FildInt64 {};
+  uint64_t X87FildInt64Next {};
 
   struct JumpTargetInfo {
     Ref BlockEntry;

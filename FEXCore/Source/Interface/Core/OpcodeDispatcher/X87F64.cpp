@@ -100,10 +100,26 @@ void OpDispatchBuilder::FILDF64(OpcodeArgs) {
   }
   auto ConvertedData = _Float_FromGPR_S(OpSize::i64Bit, ReadWidth == OpSize::i32Bit ? OpSize::i32Bit : OpSize::i64Bit, Data);
   _PushStack(ConvertedData, Invalid(), OpSize::iInvalid);
+  if (ReadWidth == OpSize::i64Bit) {
+    X87FildInt64 = Data;
+    X87FildInt64Next = Op->PC + Op->InstSize;
+  }
 }
 
 void OpDispatchBuilder::FISTF64(OpcodeArgs, bool Truncate) {
   const auto Size = OpSizeFromSrc(Op);
+
+  if (Size == OpSize::i64Bit && X87FildInt64 && Op->PC == X87FildInt64Next) {
+    // The integer the fild m64 right before loaded, whole.
+    StoreResultGPR_WithOpSize(Op, Op->Dest, X87FildInt64, OpSize::i64Bit, OpSize::i8Bit,
+                              CTX->IsVectorAtomicTSOEnabled() ? MemoryAccessType::DEFAULT : MemoryAccessType::NONTSO);
+    X87FildInt64 = nullptr;
+    if ((Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) != 0) {
+      _PopStackDestroy();
+    }
+    return;
+  }
+  X87FildInt64 = nullptr;
 
   Ref data = _ReadStackValue(0);
   bool CanUseFloatReg = Size == OpSize::i64Bit;

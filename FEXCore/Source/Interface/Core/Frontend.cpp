@@ -89,6 +89,10 @@ Decoder::Decoder(FEXCore::Core::InternalThreadState* Thread)
   }
 }
 
+void Decoder::SetX87Reduced(bool Reduced) {
+  X87Table = Reduced ? &FEXCore::X86Tables::X87F64Ops : &FEXCore::X86Tables::X87F80Ops;
+}
+
 bool Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
   if (ExecutableRangeCacheDirty.load(std::memory_order_relaxed) &&
       ExecutableRangeCacheDirty.exchange(false, std::memory_order_acquire)) {

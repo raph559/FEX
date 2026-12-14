@@ -157,14 +157,17 @@ public:
     : Features(Features)
     , GPROpSize(GPROpSize) {
     FEX_CONFIG_OPT(ReducedPrecision, X87REDUCEDPRECISION);
-    ReducedPrecisionMode = ReducedPrecision;
+    StateReduced = ReducedPrecision;
   }
   void Run(IREmitter* Emit) override;
 
 private:
   const FEXCore::HostFeatures& Features;
   const OpSize GPROpSize;
+  // The block computes in double (IREmitter::X87ReducedPrecision); the CPU state holds doubles only under
+  // X87ReducedPrecision, 80-bit values otherwise, which a block computing in double converts as it reads and writes them.
   bool ReducedPrecisionMode;
+  bool StateReduced;
   FEX_CONFIG_OPT(DisableVixlIndirectCalls, DISABLE_VIXL_INDIRECT_RUNTIME_CALLS);
 
   // Helpers
@@ -472,9 +475,12 @@ inline Ref X87StackOptimization::GetX87ValidTag_Slow(uint8_t Offset) {
 
 inline Ref X87StackOptimization::LoadStackValueAtOffset_Slow(uint8_t Offset) {
   OrderedNode* TopOffsetAddress = GetOffsetTopAddressWithCache_Slow(Offset);
-  auto Size = ReducedPrecisionMode ? OpSize::i64Bit : OpSize::i128Bit;
+  auto Size = StateReduced ? OpSize::i64Bit : OpSize::i128Bit;
   if (!TopValueCache[Offset]) {
     TopValueCache[Offset] = IREmit->_LoadMemFPR(Size, TopOffsetAddress, IREmit->_InlineConstant(MMBaseOffset()), Size, MemOffsetType::HOST_SXTX, 1);
+    if (ReducedPrecisionMode && !StateReduced) {
+      TopValueCache[Offset] = IREmit->_F80CVT(OpSize::i64Bit, TopValueCache[Offset]);
+    }
   }
   return TopValueCache[Offset];
 }
@@ -603,11 +609,15 @@ void X87StackOptimization::FlushCachedRegs() {
     FlushTopPending = false;
   }
 
-  auto Size = ReducedPrecisionMode ? OpSize::i64Bit : OpSize::i128Bit;
+  auto Size = StateReduced ? OpSize::i64Bit : OpSize::i128Bit;
   for (size_t i = 0; i < FlushValuesPending.size(); i++) {
     if (FlushValuesPending[i]) {
       OrderedNode* TopOffsetAddress = GetOffsetTopAddressWithCache_Slow(i);
-      IREmit->_StoreMemFPR(Size, TopValueCache[i], TopOffsetAddress, IREmit->_InlineConstant(MMBaseOffset()), Size, MemOffsetType::HOST_SXTX, 1);
+      Ref Value = TopValueCache[i];
+      if (ReducedPrecisionMode && !StateReduced) {
+        Value = IREmit->_F80CVTTo(Value, OpSize::i64Bit);  // a double, exactly
+      }
+      IREmit->_StoreMemFPR(Size, Value, TopOffsetAddress, IREmit->_InlineConstant(MMBaseOffset()), Size, MemOffsetType::HOST_SXTX, 1);
       // store
       FlushValuesPending[i] = false;
     }
@@ -725,6 +735,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
   // Initialize IREmit member
   IREmit = Emit;
   IR = &CurrentIR;
+  ReducedPrecisionMode = Emit->X87ReducedPrecision;
 
   // Run optimization proper
   for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {

@@ -516,10 +516,10 @@ void OpDispatchBuilder::X87FNSAVE(OpcodeArgs) {
   }
 
   auto SevenConst = Constant(7);
-  const auto LoadSize = ReducedPrecisionMode ? OpSize::i64Bit : OpSize::i128Bit;
+  const auto LoadSize = X87StateReduced ? OpSize::i64Bit : OpSize::i128Bit;
   for (int i = 0; i < 7; ++i) {
     Ref data = _LoadContextFPRIndexed(Top, LoadSize, MMBaseOffset(), IR::OpSizeToSize(OpSize::i128Bit));
-    if (ReducedPrecisionMode) {
+    if (X87StateReduced) {
       data = _F80CVTTo(data, OpSize::i64Bit);
     }
     _StoreMemFPR(OpSize::i128Bit, data, Mem, Constant((IR::OpSizeToSize(Size) * 7) + (10 * i)), OpSize::i8Bit, MemOffsetType::SXTX, 1);
@@ -528,7 +528,7 @@ void OpDispatchBuilder::X87FNSAVE(OpcodeArgs) {
 
   // The final st(7) needs a bit of special handling here
   Ref data = _LoadContextFPRIndexed(Top, LoadSize, MMBaseOffset(), IR::OpSizeToSize(OpSize::i128Bit));
-  if (ReducedPrecisionMode) {
+  if (X87StateReduced) {
     data = _F80CVTTo(data, OpSize::i64Bit);
   }
   // ST7 broken in to two parts
@@ -549,7 +549,7 @@ void OpDispatchBuilder::X87FRSTOR(OpcodeArgs) {
 
   auto NewFCW = _LoadMemGPR(OpSize::i16Bit, Mem, OpSize::i16Bit);
   _StoreContextGPR(OpSize::i16Bit, NewFCW, offsetof(FEXCore::Core::CPUState, FCW));
-  if (ReducedPrecisionMode) {
+  if (X87StateReduced) {
     // ignore the rounding precision, we're always 64-bit in F64.
     // extract rounding mode
     Ref roundingMode = NewFCW;
@@ -571,12 +571,12 @@ void OpDispatchBuilder::X87FRSTOR(OpcodeArgs) {
   auto low = Constant(~0ULL);
   auto high = Constant(0xFFFF);
   Ref Mask = _VLoadTwoGPRs(low, high);
-  const auto StoreSize = ReducedPrecisionMode ? OpSize::i64Bit : OpSize::i128Bit;
+  const auto StoreSize = X87StateReduced ? OpSize::i64Bit : OpSize::i128Bit;
   for (int i = 0; i < 7; ++i) {
     Ref Reg = _LoadMemFPR(OpSize::i128Bit, Mem, Constant((IR::OpSizeToSize(Size) * 7) + (10 * i)), OpSize::i8Bit, MemOffsetType::SXTX, 1);
     // Mask off the top bits
     Reg = _VAnd(OpSize::i128Bit, Reg, Mask);
-    if (ReducedPrecisionMode) {
+    if (X87StateReduced) {
       // Convert to double precision
       Reg = _F80CVT(OpSize::i64Bit, Reg);
     }
@@ -592,7 +592,7 @@ void OpDispatchBuilder::X87FRSTOR(OpcodeArgs) {
   Ref Reg = _LoadMemFPR(OpSize::i64Bit, Mem, Constant((IR::OpSizeToSize(Size) * 7) + (10 * 7)), OpSize::i8Bit, MemOffsetType::SXTX, 1);
   Ref RegHigh = _LoadMemFPR(OpSize::i16Bit, Mem, Constant((IR::OpSizeToSize(Size) * 7) + (10 * 7) + 8), OpSize::i8Bit, MemOffsetType::SXTX, 1);
   Reg = _VInsElement(OpSize::i128Bit, OpSize::i16Bit, 4, 0, Reg, RegHigh);
-  if (ReducedPrecisionMode) {
+  if (X87StateReduced) {
     Reg = _F80CVT(OpSize::i64Bit, Reg); // Convert to double precision
   }
   _StoreContextFPRIndexed(Reg, Top, StoreSize, MMBaseOffset(), IR::OpSizeToSize(OpSize::i128Bit));
