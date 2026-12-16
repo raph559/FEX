@@ -752,25 +752,44 @@ size_t X87ScanInstruction(const uint8_t* P, size_t N, bool* Kept, bool* X87) {
   return i <= N ? i : 0;
 }
 
-// The instruction after the PAUSE at Index whose memory a spin loop reads, for SpinPause: the next one if it accesses
-// memory, or the one after a mov into a register its address does not use, from a register or an immediate (Feral's
-// GL ring waits with `pause; mov %edx,%eax; xchg %al,(%esi)`). Otherwise none, and the PAUSE stays a yield.
-FEXCore::X86Tables::DecodedOp PauseWatchedAccess(const FEXCore::Frontend::Decoder::DecodedBlocks& Block, size_t Index) {
+// The instruction Ahead places after the one at Index of Blocks[BlockIndex], in that block or in the ones that follow
+// on from it in memory, or null. Code entered past its PAUSE (`jmp 2f; 1: pause; 2: mov ...; jne 1b`, Tomb Raider's
+// GL ring) decodes as a block holding the PAUSE alone, which ends where the jmp's target starts the next one.
+FEXCore::X86Tables::DecodedOp InstructionAfter(const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>& Blocks,
+                                               size_t BlockIndex, size_t Index, size_t Ahead) {
+  size_t i = Index + Ahead;
+  while (i >= Blocks[BlockIndex].NumInstructions) {
+    const auto& Block = Blocks[BlockIndex];
+    if (BlockIndex + 1 >= Blocks.size() || Blocks[BlockIndex + 1].Entry != Block.Entry + Block.Size) {
+      return nullptr;
+    }
+    i -= Block.NumInstructions;
+    ++BlockIndex;
+  }
+  return &Blocks[BlockIndex].DecodedInstructions[i];
+}
+
+// The instruction after the PAUSE at Index of Blocks[BlockIndex] whose memory a spin loop reads, for SpinPause: the
+// next one if it accesses memory, or the one after a mov into a register its address does not use, from a register or
+// an immediate (Feral's GL ring waits with `pause; mov %edx,%eax; xchg %al,(%esi)`). Otherwise none, and the PAUSE stays
+// a yield.
+FEXCore::X86Tables::DecodedOp PauseWatchedAccess(const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>& Blocks,
+                                                 size_t BlockIndex, size_t Index) {
   using namespace FEXCore::X86Tables;
-  if (Index + 1 >= Block.NumInstructions) {
+  const DecodedOp Next = InstructionAfter(Blocks, BlockIndex, Index, 1);
+  if (!Next) {
     return nullptr;
   }
-  const DecodedOp Next = &Block.DecodedInstructions[Index + 1];
   if (FEXCore::IR::OpDispatchBuilder::WatchedOperand(Next)) {
     return Next;
   }
   const uint16_t Op = Next->OP;
   const bool Mov = (Op == 0x88 || Op == 0x89 || Op == 0x8A || Op == 0x8B || (Op >= 0xB0 && Op <= 0xBF)) && Next->Dest.IsGPR() &&
                    (Next->Src[0].IsGPR() || Next->Src[0].IsLiteral());
-  if (!Mov || Index + 2 >= Block.NumInstructions) {
+  const DecodedOp After = Mov ? InstructionAfter(Blocks, BlockIndex, Index, 2) : nullptr;
+  if (!After) {
     return nullptr;
   }
-  const DecodedOp After = &Block.DecodedInstructions[Index + 2];
   const DecodedOperand* Memory = FEXCore::IR::OpDispatchBuilder::WatchedOperand(After);
   if (!Memory) {
     return nullptr;
@@ -1065,7 +1084,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         }
 
         const bool IsPause = DecodedInfo->OP == 0x90 && (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_REP_PREFIX);
-        Thread->OpDispatcher->SetPauseWatch(IsPause ? PauseWatchedAccess(Block, i) : nullptr);
+        Thread->OpDispatcher->SetPauseWatch(IsPause ? PauseWatchedAccess(*CodeBlocks, j, i) : nullptr);
 
         if (TableInfo && TableInfo->OpcodeDispatcher.OpDispatch) {
           auto Fn = TableInfo->OpcodeDispatcher.OpDispatch;
