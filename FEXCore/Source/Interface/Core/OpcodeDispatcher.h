@@ -382,11 +382,12 @@ public:
   void SetPauseWatch(FEXCore::X86Tables::DecodedOp Watch) {
     PauseWatch = Watch;
   }
-  // The memory operand of an instruction, the one a spin loop's PAUSE watches (SpinPause), or null.
+  // The memory operand of an instruction, the one a spin loop's PAUSE watches (SpinPause), or null. A register's own
+  // memory, [reg] with no displacement, decodes as GPRDirect: Feral's GL ring reads its byte so (xchg %al,(%esi)).
   static const X86Tables::DecodedOperand* WatchedOperand(X86Tables::DecodedOp Op) {
     auto Mem = [](const X86Tables::DecodedOperand& O) {
-      return O.IsGPRIndirect() || O.IsGPRIndirectRelocation() || O.IsSIB() || O.IsSIBRelocation() || O.IsRIPRelative() ||
-             O.IsRIPRelativeRelocation();
+      return O.IsGPRDirect() || O.IsGPRIndirect() || O.IsGPRIndirectRelocation() || O.IsSIB() || O.IsSIBRelocation() ||
+             O.IsRIPRelative() || O.IsRIPRelativeRelocation();
     };
     // A literal is an address as a destination and an immediate as a source.
     if (Mem(Op->Dest) || Op->Dest.IsLiteral() || Op->Dest.IsLiteralRelocation()) {

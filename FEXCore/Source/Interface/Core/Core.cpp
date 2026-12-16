@@ -795,7 +795,8 @@ FEXCore::X86Tables::DecodedOp PauseWatchedAccess(const fextl::vector<FEXCore::Fr
     return nullptr;
   }
   const uint8_t Written = Next->Dest.Data.GPR.GPR;
-  const bool Uses = Memory->IsGPRIndirect() || Memory->IsGPRIndirectRelocation() ? Memory->Data.GPRIndirect.GPR == Written :
+  const bool Uses = Memory->IsGPRDirect()                                         ? Memory->Data.GPR.GPR == Written :
+                    Memory->IsGPRIndirect() || Memory->IsGPRIndirectRelocation() ? Memory->Data.GPRIndirect.GPR == Written :
                     Memory->IsSIB() || Memory->IsSIBRelocation() ? Memory->Data.SIB.Base == Written || Memory->Data.SIB.Index == Written :
                                                                    false;
   return Uses ? nullptr : After;
