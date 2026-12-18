@@ -89,6 +89,7 @@ static void fexfn_impl_libGL_GL_SetGuestXDisplayString(uintptr_t GuestTarget, ui
 #include <atomic>
 #ifdef IS_32BIT_THUNK
 #include <algorithm>
+#include <cstdio>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -156,15 +157,41 @@ static inline void* buf_ptr_mut(void* p, GLenum binding_pname) {
     return reinterpret_cast<void (*)()>(&wrap_##name); \
   }
 
+// A wrapper that first runs `before` (its parameters are in scope).
+#define GL_LOW4G_WRAP_BEFORE(name, ret, params, call_args, before) \
+  static std::atomic<fexldr_type_libGL_##name*> s_real_##name {nullptr}; \
+  static ret wrap_##name params { \
+    before; \
+    return s_real_##name.load(std::memory_order_acquire) call_args; \
+  } \
+  static void (*reg_##name(void (*real_fn)()))() { \
+    s_real_##name.store(reinterpret_cast<fexldr_type_libGL_##name*>(real_fn), std::memory_order_release); \
+    return reinterpret_cast<void (*)()>(&wrap_##name); \
+  }
+
+// A buffer given new data store (glBufferData) is unmapped if it was mapped: a 32-bit program's shadow of its mapping
+// goes back to the program's heap (below 4 GiB), which would otherwise keep it for good.
+#ifdef IS_32BIT_THUNK
+static void shadow_drop_target(GLenum target);
+static void shadow_drop_buffer(GLuint buffer);
+#else
+static inline void shadow_drop_target(GLenum) {}
+static inline void shadow_drop_buffer(GLuint) {}
+#endif
+
 // Unconditional data pointers
-GL_LOW4G_WRAP(glBufferData, void, (GLenum t, GLsizeiptr s, const void* d, GLenum u), (t, s, fex_low_to_host_ptr(d), u))
-GL_LOW4G_WRAP(glBufferDataARB, void, (GLenum t, GLsizeiptrARB s, const void* d, GLenum u), (t, s, fex_low_to_host_ptr(d), u))
+GL_LOW4G_WRAP_BEFORE(glBufferData, void, (GLenum t, GLsizeiptr s, const void* d, GLenum u), (t, s, fex_low_to_host_ptr(d), u),
+                     shadow_drop_target(t))
+GL_LOW4G_WRAP_BEFORE(glBufferDataARB, void, (GLenum t, GLsizeiptrARB s, const void* d, GLenum u),
+                     (t, s, fex_low_to_host_ptr(d), u), shadow_drop_target(t))
 GL_LOW4G_WRAP(glBufferSubData, void, (GLenum t, GLintptr o, GLsizeiptr s, const void* d), (t, o, s, fex_low_to_host_ptr(d)))
 GL_LOW4G_WRAP(glBufferSubDataARB, void, (GLenum t, GLintptrARB o, GLsizeiptrARB s, const void* d), (t, o, s, fex_low_to_host_ptr(d)))
 GL_LOW4G_WRAP(glGetBufferSubData, void, (GLenum t, GLintptr o, GLsizeiptr s, void* d), (t, o, s, fex_low_to_host_ptr(d)))
 GL_LOW4G_WRAP(glGetBufferSubDataARB, void, (GLenum t, GLintptrARB o, GLsizeiptrARB s, void* d), (t, o, s, fex_low_to_host_ptr(d)))
-GL_LOW4G_WRAP(glNamedBufferData, void, (GLuint b, GLsizeiptr s, const void* d, GLenum u), (b, s, fex_low_to_host_ptr(d), u))
-GL_LOW4G_WRAP(glNamedBufferDataEXT, void, (GLuint b, GLsizeiptr s, const void* d, GLenum u), (b, s, fex_low_to_host_ptr(d), u))
+GL_LOW4G_WRAP_BEFORE(glNamedBufferData, void, (GLuint b, GLsizeiptr s, const void* d, GLenum u),
+                     (b, s, fex_low_to_host_ptr(d), u), shadow_drop_buffer(b))
+GL_LOW4G_WRAP_BEFORE(glNamedBufferDataEXT, void, (GLuint b, GLsizeiptr s, const void* d, GLenum u),
+                     (b, s, fex_low_to_host_ptr(d), u), shadow_drop_buffer(b))
 GL_LOW4G_WRAP(glNamedBufferSubData, void, (GLuint b, GLintptr o, GLsizeiptr s, const void* d), (b, o, s, fex_low_to_host_ptr(d)))
 GL_LOW4G_WRAP(glNamedBufferSubDataEXT, void, (GLuint b, GLintptr o, GLsizeiptr s, const void* d), (b, o, s, fex_low_to_host_ptr(d)))
 GL_LOW4G_WRAP(glGetNamedBufferSubData, void, (GLuint b, GLintptr o, GLsizeiptr s, void* d), (b, o, s, fex_low_to_host_ptr(d)))
@@ -429,6 +456,8 @@ static void* get_current_glx_ctx() {
   return fexldr_ptr_libGL_glXGetCurrentContext ? reinterpret_cast<void*>(fexldr_ptr_libGL_glXGetCurrentContext()) : nullptr;
 }
 
+static void shadow_report_no_room(GLuint buffer, size_t bytes);
+
 static void* shadow_register_map(GLuint buffer, void* host_ptr, size_t length, bool readable, bool writable, bool flush_explicit, bool persistent) {
   if (!host_ptr) {
     return nullptr;
@@ -442,6 +471,7 @@ static void* shadow_register_map(GLuint buffer, void* host_ptr, size_t length, b
   size_t alloc_size = length > 0 ? length : 1;
   void* gptr = GuestMalloc(static_cast<guest_size_t>(alloc_size));
   if (!gptr) {
+    shadow_report_no_room(buffer, alloc_size);
     return nullptr;
   }
   uint32_t gaddr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(gptr));
@@ -449,14 +479,17 @@ static void* shadow_register_map(GLuint buffer, void* host_ptr, size_t length, b
     memcpy(reinterpret_cast<void*>(fex_low_to_host_addr(gaddr)), host_ptr, length);
   }
   void* ctx = get_current_glx_ctx();
+  uint32_t stale = 0;
   {
     std::lock_guard lk(s_map_mu);
-    // Remove any stale entry for the same (ctx, buffer)
+    // Remove any stale entry for the same (ctx, buffer): its buffer was unmapped without us (deleted or given new data
+    // store while mapped); its shadow goes back to the program's heap below.
     for (auto it = s_maps.begin(); it != s_maps.end(); ++it) {
       if (it->ctx == ctx && it->buffer == buffer) {
         if (it->persistent) {
           s_persistent_maps.fetch_sub(1, std::memory_order_relaxed);
         }
+        stale = it->guest_ptr;
         s_maps.erase(it);
         break;
       }
@@ -475,7 +508,73 @@ static void* shadow_register_map(GLuint buffer, void* host_ptr, size_t length, b
       s_persistent_maps.fetch_add(1, std::memory_order_relaxed);
     }
   }
+  if (stale && GuestFree) {
+    GuestFree(reinterpret_cast<void*>(static_cast<uintptr_t>(stale)));
+  }
   return reinterpret_cast<void*>(static_cast<uintptr_t>(gaddr));
+}
+
+// The shadows of `buffer` mapped in the current context, taken out: the buffer was unmapped without glUnmapBuffer
+// (deleted, or given new data store). Each goes back to the program's heap.
+static void shadow_drop_buffer(GLuint buffer) {
+  if (!buffer || !GuestFree) {
+    return;
+  }
+  void* ctx = get_current_glx_ctx();
+  std::vector<uint32_t> freed;
+  {
+    std::lock_guard lk(s_map_mu);
+    for (auto it = s_maps.begin(); it != s_maps.end();) {
+      if (it->ctx == ctx && it->buffer == buffer) {
+        if (it->persistent) {
+          s_persistent_maps.fetch_sub(1, std::memory_order_relaxed);
+        }
+        freed.push_back(it->guest_ptr);
+        it = s_maps.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  for (uint32_t p : freed) {
+    GuestFree(reinterpret_cast<void*>(static_cast<uintptr_t>(p)));
+  }
+}
+
+// As shadow_drop_buffer, for the buffer bound to `target`: asked only while the context has a shadow at all.
+static void shadow_drop_target(GLenum target) {
+  void* ctx = get_current_glx_ctx();
+  {
+    std::lock_guard lk(s_map_mu);
+    bool any = false;
+    for (const auto& m : s_maps) {
+      any |= m.ctx == ctx;
+    }
+    if (!any) {
+      return;
+    }
+  }
+  shadow_drop_buffer(get_bound_buffer_id(target));
+}
+
+// A shadow that found no room in the program's heap: the program then sees glMapBuffer fail. The first three, then
+// one in 256, with the shadows held then.
+static void shadow_report_no_room(GLuint buffer, size_t bytes) {
+  static std::atomic<uint32_t> told {0};
+  uint32_t n = told.fetch_add(1, std::memory_order_relaxed);
+  if (n >= 3 && n % 256) {
+    return;
+  }
+  size_t count = 0, held = 0;
+  {
+    std::lock_guard lk(s_map_mu);
+    for (const auto& m : s_maps) {
+      count++;
+      held += m.length;
+    }
+  }
+  fprintf(stderr, "32-bit GL: no room in the program's heap for a %zu KiB shadow of buffer %u (refusal %u); %zu shadows "
+                  "of mapped buffers hold %zu KiB\n", bytes >> 10, buffer, n + 1, count, held >> 10);
 }
 
 static void shadow_flush_range(GLuint buffer, GLintptr offset, GLsizeiptr length) {
@@ -784,6 +883,34 @@ static void (*reg_glUnmapNamedBufferEXT(void (*real_fn)()))() {
   return reinterpret_cast<void (*)()>(&wrap_glUnmapNamedBufferEXT);
 }
 
+// A buffer deleted while mapped is unmapped with it: its shadow goes back to the program's heap.
+static std::atomic<fexldr_type_libGL_glDeleteBuffers*> s_real_glDeleteBuffers {nullptr};
+static void wrap_glDeleteBuffers(GLsizei n, const GLuint* buffers) {
+  const GLuint* ids = fex_low_to_host_ptr(buffers);
+  for (GLsizei i = 0; ids && i < n; i++) {
+    shadow_drop_buffer(ids[i]);
+  }
+  s_real_glDeleteBuffers.load(std::memory_order_acquire)(n, buffers);
+}
+static void (*reg_glDeleteBuffers(void (*real_fn)()))() {
+  s_real_glDeleteBuffers.store(reinterpret_cast<fexldr_type_libGL_glDeleteBuffers*>(real_fn), std::memory_order_release);
+  return reinterpret_cast<void (*)()>(&wrap_glDeleteBuffers);
+}
+
+static std::atomic<fexldr_type_libGL_glDeleteBuffersARB*> s_real_glDeleteBuffersARB {nullptr};
+static void wrap_glDeleteBuffersARB(GLsizei n, const GLuint* buffers) {
+  const GLuint* ids = fex_low_to_host_ptr(buffers);
+  for (GLsizei i = 0; ids && i < n; i++) {
+    shadow_drop_buffer(ids[i]);
+  }
+  s_real_glDeleteBuffersARB.load(std::memory_order_acquire)(n, buffers);
+}
+static void (*reg_glDeleteBuffersARB(void (*real_fn)()))() {
+  s_real_glDeleteBuffersARB.store(reinterpret_cast<fexldr_type_libGL_glDeleteBuffersARB*>(real_fn),
+                                  std::memory_order_release);
+  return reinterpret_cast<void (*)()>(&wrap_glDeleteBuffersARB);
+}
+
 // Handle recycling, GLsync ptr labels, and persistent shadow flushes
 static std::atomic<fexldr_type_libGL_glDeleteSync*> s_real_glDeleteSync {nullptr};
 static void wrap_glDeleteSync(GLsync sync) {
@@ -996,6 +1123,8 @@ static void (*reg_glFenceSync(void (*real_fn)()))() {
   M(glUnmapBufferARB) \
   M(glUnmapNamedBuffer) \
   M(glUnmapNamedBufferEXT) \
+  M(glDeleteBuffers) \
+  M(glDeleteBuffersARB) \
   M(glDeleteSync) \
   M(glXDestroyContext) \
   M(glObjectPtrLabel) \

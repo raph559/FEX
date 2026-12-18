@@ -8,6 +8,9 @@
 #include <FEXCore/fextl/map.h>
 #include <FEXCore/fextl/memory.h>
 
+#include <FEXCore/Utils/LogManager.h>
+
+#include <atomic>
 #include <bitset>
 #include <linux/mman.h>
 #include <unistd.h>
@@ -75,6 +78,37 @@ private:
   // Set that contains 4k mapped pages
   // This is the full 32bit memory range
   std::bitset<0x10'0000> MappedPages;
+
+  // A line for a mapping that finds no room below 4 GiB, or that the host refuses: a 32-bit program's malloc then fails
+  // (Tomb Raider stopped on "Out of memory, size = 1" after 5 to 34 minutes, with nothing said). The first three, then
+  // one in 256, with what is mapped below 4 GiB and its largest free run. Under AllocMutex.
+  void ReportNoRoom(size_t Length, int Error) {
+    static std::atomic<uint32_t> Told {0};
+    const uint32_t N = Told.fetch_add(1, std::memory_order_relaxed);
+    if (N >= 3 && N % 256) {
+      return;
+    }
+    uint64_t Mapped = 0, Largest = 0, LargestAt = 0, Run = 0, RunAt = 0;
+    for (uint64_t Page = BASE_KEY; Page < TOP_KEY; Page++) {
+      if (MappedPages.test(Page)) {
+        Mapped++;
+        Run = 0;
+        continue;
+      }
+      if (!Run) {
+        RunAt = Page;
+      }
+      if (++Run > Largest) {
+        Largest = Run;
+        LargestAt = RunAt;
+      }
+    }
+    LogMan::Msg::IFmt("x86 32-bit: {} a mapping of {} KiB below 4 GiB (refusal {}): {} MiB of it mapped, the largest "
+                      "free run {} KiB at {:#x}",
+                      Error == ENOMEM ? "no room for" : "the host refused", Length >> 10, N + 1,
+                      (Mapped << FEXCore::Utils::FEX_PAGE_SHIFT) >> 20, (Largest << FEXCore::Utils::FEX_PAGE_SHIFT) >> 10,
+                      LargestAt << FEXCore::Utils::FEX_PAGE_SHIFT);
+  }
   fextl::map<uint32_t, int> PageToShm {};
   uint64_t LastScanLocation {};
   uint64_t LastKeyLocation {};
@@ -187,6 +221,7 @@ restart: {
 
   uint64_t UpperPage = LowerPage + PagesLength;
   if (LowerPage == 0) {
+    ReportNoRoom(length, ENOMEM);
     return reinterpret_cast<void*>(-ENOMEM);
   }
   {
@@ -195,7 +230,9 @@ restart: {
       ::mmap(reinterpret_cast<void*>(LowerPage << FEXCore::Utils::FEX_PAGE_SHIFT), length, prot, flags | FEX_MAP_FIXED_NOREPLACE, fd, offset);
 
     if (MappedPtr == MAP_FAILED && errno != EEXIST) {
-      return reinterpret_cast<void*>(-errno);
+      const int Error = errno;
+      ReportNoRoom(length, Error);
+      return reinterpret_cast<void*>(-Error);
     } else if (MappedPtr == MAP_FAILED) {
       if (UpperPage == TOP_KEY) {
         BottomPage = BASE_KEY;
@@ -203,7 +240,9 @@ restart: {
         goto restart;
       } else if (Wrapped && LowerPage >= LastScanLocation) {
         // We linear scanned the entire memory range. Give up
-        return (void*)(uintptr_t)-errno;
+        const int Error = errno;
+        ReportNoRoom(length, ENOMEM);
+        return (void*)(uintptr_t)-Error;
       } else {
         // Try again
         if (SearchDown) {
