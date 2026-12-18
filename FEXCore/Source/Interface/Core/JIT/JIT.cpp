@@ -170,21 +170,72 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
     } break;
 
     case FABI_F80_I16_F64_PTR: {
-      // Linux Reg/Win32 Reg:
-      // tmp4 (x4/x13): FallbackHandler
-      // x30: return
-      // vtmp1 (v0/v16): source
-      str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
-
+      // A double to the 80-bit format (F80CVTTo), here in the block: the dispatcher's handler (EmitF64ToExtF80) does the
+      // same steps, but each call also wrote the static registers to the CPU state and saved NZCV. A block computing
+      // x87 in double under X87ReducedPrecisionLibraries converts every x87 value it writes back to the 80-bit state so;
+      // in Tomb Raider's FMOD mixer the calls took a third of the thread. Exact for every double (zeros, denormals,
+      // infinities and NaNs as the handler), and flag-free: NZCV holds the guest's flags here.
       const auto Src1 = GetVReg(IROp->Args[0]);
-      fmov(VTMP1.D(), Src1.D());
+      const auto Dst = GetVReg(Node);
+      ARMEmitter::ForwardLabel InfNaN, ZeroDenormal, ZeroResult, NaN, Done;
+      ARMEmitter::BiDirectionalLabel NormalPath;
 
-      ldr(TMP1, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, ABIHandler));
-      ldr(TMP4, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, Func));
-      blr(TMP1);
+      fmov(ARMEmitter::Size::i64Bit, TMP1, Src1.D());
+      lsr(ARMEmitter::Size::i64Bit, TMP4, TMP1, 63);
+      ubfx(ARMEmitter::Size::i64Bit, TMP2, TMP1, 52, 11);
+      LoadConstant(ARMEmitter::Size::i64Bit, TMP3, 0x000FFFFFFFFFFFFFULL);
+      and_(ARMEmitter::Size::i64Bit, TMP3, TMP1, TMP3);
+      // The exponent is 0x7FF exactly when adding one sets bit 11 (no compare: it would set NZCV).
+      add(ARMEmitter::Size::i64Bit, TMP1, TMP2, 1);
+      (void)tbnz(TMP1, 11, &InfNaN);
+      (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &ZeroDenormal);
 
-      ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
-      FillF80Result();
+      (void)Bind(&NormalPath);
+      // Exponent bias adjustment where bias difference is 0x3C00
+      add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 0x3000);
+      add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 0xC00);
+      orr(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4, ARMEmitter::ShiftType::LSL, 15);
+      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, 0x0010000000000000ULL);
+      orr(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP1);
+      lsl(ARMEmitter::Size::i64Bit, TMP3, TMP3, 11);
+      fmov(ARMEmitter::Size::i64Bit, Dst.D(), TMP3);
+      ins(ARMEmitter::SubRegSize::i16Bit, Dst, 4, TMP2);
+      (void)b(&Done);
+
+      (void)Bind(&ZeroDenormal);
+      (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &ZeroResult);
+      clz(ARMEmitter::Size::i64Bit, TMP1, TMP3);
+      sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 11);
+      mov(ARMEmitter::Size::i64Bit, TMP2, 1);
+      sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
+      lslv(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP1);
+      (void)b(&NormalPath);
+
+      (void)Bind(&ZeroResult);
+      lsl(ARMEmitter::Size::i64Bit, TMP2, TMP4, 15);
+      movi(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), 0);
+      ins(ARMEmitter::SubRegSize::i16Bit, Dst, 4, TMP2);
+      (void)b(&Done);
+
+      (void)Bind(&InfNaN);
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP3, &NaN);
+      lsl(ARMEmitter::Size::i64Bit, TMP2, TMP4, 15);
+      orr(ARMEmitter::Size::i64Bit, TMP2, TMP2, 0x7FFF);
+      LoadConstant(ARMEmitter::Size::i64Bit, TMP3, 0x8000000000000000ULL);
+      fmov(ARMEmitter::Size::i64Bit, Dst.D(), TMP3);
+      ins(ARMEmitter::SubRegSize::i16Bit, Dst, 4, TMP2);
+      (void)b(&Done);
+
+      (void)Bind(&NaN);
+      lsl(ARMEmitter::Size::i64Bit, TMP2, TMP4, 15);
+      orr(ARMEmitter::Size::i64Bit, TMP2, TMP2, 0x7FFF);
+      lsl(ARMEmitter::Size::i64Bit, TMP3, TMP3, 11);
+      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, 0xC000000000000000ULL);
+      orr(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP1);
+      fmov(ARMEmitter::Size::i64Bit, Dst.D(), TMP3);
+      ins(ARMEmitter::SubRegSize::i16Bit, Dst, 4, TMP2);
+
+      (void)Bind(&Done);
     } break;
 
     case FABI_F80_I16_I16_PTR:
@@ -231,13 +282,77 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
     } break;
 
     case FABI_F64_I16_F80_PTR: {
+      // An 80-bit value to a double (F80CVT), its common values here in the block: the fast path of the dispatcher's
+      // handler (EmitExtF80ToF64Inline, the same steps), which each call reached only after writing the static
+      // registers to the CPU state. A block computing x87 in double under X87ReducedPrecisionLibraries converts every
+      // x87 value it reads from the 80-bit state so. Zeros and values with the integer bit set and an exponent the
+      // double takes are rounded under the FCW's rounding control as extF80_to_f64 does; anything else calls the
+      // handler as before. Flag-free: NZCV holds the guest's flags here.
+      const auto Src1 = GetVReg(IROp->Args[0]);
+      const auto Dst = GetVReg(Node);
+      ARMEmitter::ForwardLabel Slow, Zero, Directed, UpOrZero, Pack, Done;
+
+      umov<ARMEmitter::SubRegSize::i64Bit>(TMP1, Src1, 0);
+      umov<ARMEmitter::SubRegSize::i16Bit>(TMP2, Src1, 4);
+      and_(ARMEmitter::Size::i32Bit, TMP3, TMP2, 0x7FFF);
+      (void)cbz(ARMEmitter::Size::i32Bit, TMP3, &Zero);
+      (void)tbz(TMP1, 63, &Slow);
+      // TMP3 = exponent - 0x3C01, one less than the double's biased exponent; the plain path needs 0 <= TMP3 < 0x7FD.
+      sub(ARMEmitter::Size::i32Bit, TMP3, TMP3, 0x3, true);
+      sub(ARMEmitter::Size::i32Bit, TMP3, TMP3, 0xC01);
+      (void)tbnz(TMP3, 31, &Slow);
+      sub(ARMEmitter::Size::i32Bit, TMP3, TMP3, 0x7FD);
+      (void)tbz(TMP3, 31, &Slow);
+      add(ARMEmitter::Size::i32Bit, TMP3, TMP3, 0x7FD);
+
+      ldrh(TMP4.W(), STATE, offsetof(FEXCore::Core::CPUState, FCW));
+      ubfx(ARMEmitter::Size::i32Bit, TMP4, TMP4, 10, 2);
+      lsr(ARMEmitter::Size::i32Bit, TMP2, TMP2, 15);
+      lsl(ARMEmitter::Size::i64Bit, TMP3, TMP3, 52);
+      orr(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP2, ARMEmitter::ShiftType::LSL, 63);
+      and_(ARMEmitter::Size::i64Bit, TMP2, TMP1, 0x7FF);
+      lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, 11);
+      (void)cbnz(ARMEmitter::Size::i32Bit, TMP4, &Directed);
+      // Nearest even: up when the bits dropped are over half, or exactly half with an odd significand.
+      and_(ARMEmitter::Size::i64Bit, TMP4, TMP1, 1);
+      add(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4);
+      add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 0x3FF);
+      add(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSR, 11);
+      (void)b(&Pack);
+
+      (void)Bind(&Directed);
+      (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &Pack);
+      (void)tbnz(TMP4, 1, &UpOrZero);
+      // Down: only a negative value moves away from zero.
+      (void)tbz(TMP3, 63, &Pack);
+      add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
+      (void)b(&Pack);
+      (void)Bind(&UpOrZero);
+      (void)tbnz(TMP4, 0, &Pack);
+      // Up: only a positive value moves away from zero.
+      (void)tbnz(TMP3, 63, &Pack);
+      add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
+
+      (void)Bind(&Pack);
+      // The significand's integer bit adds the one missing from the exponent, and a carry out of rounding one more.
+      add(ARMEmitter::Size::i64Bit, TMP1, TMP3, TMP1);
+      fmov(ARMEmitter::Size::i64Bit, Dst.D(), TMP1);
+      (void)b(&Done);
+
+      (void)Bind(&Zero);
+      // Denormals and pseudo-denormals stay on softfloat.
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Slow);
+      lsr(ARMEmitter::Size::i32Bit, TMP2, TMP2, 15);
+      lsl(ARMEmitter::Size::i64Bit, TMP1, TMP2, 63);
+      fmov(ARMEmitter::Size::i64Bit, Dst.D(), TMP1);
+      (void)b(&Done);
+
+      (void)Bind(&Slow);
       // Linux Reg/Win32 Reg:
       // tmp4 (x4/x13): FallbackHandler
       // x30: return
       // vtmp1 (v0/v16): source
       str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
-
-      const auto Src1 = GetVReg(IROp->Args[0]);
       mov(VTMP1.Q(), Src1.Q());
 
       ldr(TMP1, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, ABIHandler));
@@ -246,6 +361,8 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
 
       ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
       FillF64Result();
+
+      (void)Bind(&Done);
     } break;
 
     case FABI_F64_F64_PTR: {

@@ -26,6 +26,7 @@
 #endif
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstring>
 
@@ -646,6 +647,17 @@ void Dispatcher::EmitDispatcher() {
 
     for (auto ABI : ABIS) {
       ABIPointers[ABI] = GenerateABICall(ABI);
+    }
+    // Where each fallback handler starts in the dispatcher's code, once a process, for reading profiles that place
+    // samples in it ("+0x... of 64 KiB"), as FallbackABI numbers them.
+    static std::atomic<bool> Told {false};
+    if (!Told.exchange(true)) {
+      fextl::string Line;
+      for (auto ABI : ABIS) {
+        Line += fextl::fmt::format("{}{} +{:#x}", Line.empty() ? "" : ", ", static_cast<int>(ABI),
+                                   ABIPointers[ABI] - reinterpret_cast<uint64_t>(GetBufferBase()));
+      }
+      LogMan::Msg::IFmt("dispatcher: fallback handlers by FallbackABI: {}", Line);
     }
   }
 
