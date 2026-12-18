@@ -80,17 +80,6 @@ static void PrintVectorValue(uint64_t Value, uint64_t ValueUpper) {
   LogMan::Msg::DFmt("Value: 0x{:016x}'{:016x}", ValueUpper, Value);
 }
 
-// SpinPause (MiscOps.cpp) in a spin whose byte has stayed the same for 200 microseconds: the thread sleeps for 50
-// microseconds, or 100 once the byte has stayed the same for 2 milliseconds, and so leaves its core. Neither the sleep
-// nor the way back to the next PAUSE is a gap between two PAUSEs that would start a new spin (PauseSleptAt).
-static void SpinPauseSleep(FEXCore::Core::CpuStateFrame* Frame) {
-  const uint64_t Frequency = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
-  const uint64_t Age = FEXCore::Utils::SpinWaitLock::GetCycleCounter() - Frame->PauseUnchangedSince;
-  const struct timespec Duration {0, Age < Frequency / 500 ? 50000 : 100000};
-  nanosleep(&Duration, nullptr);
-  Frame->PauseLastTick = Frame->PauseSleptAt = FEXCore::Utils::SpinWaitLock::GetCycleCounter();
-}
-
 // SpinPause (MiscOps.cpp) every SPIN_COUNT_BATCH spins begun: what the thread counted goes to the host's counters.
 static void SpinPauseCount(FEXCore::Core::CpuStateFrame* Frame) {
   const uint64_t Frequency = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
@@ -98,6 +87,23 @@ static void SpinPauseCount(FEXCore::Core::CpuStateFrame* Frame) {
   FEXCore::JITMemory::Stats.PauseSpinNs.fetch_add(Frequency >= 1000000 ? Frame->PauseSpinTicks * 1000 / (Frequency / 1000000) : 0,
                                          std::memory_order_relaxed);
   Frame->PauseSpins = Frame->PauseSpinTicks = 0;
+}
+
+// SpinPause (MiscOps.cpp) in a spin whose byte has stayed the same for 200 microseconds: the thread sleeps for 50
+// microseconds, or 100 once the byte has stayed the same for 2 milliseconds, and so leaves its core. Neither the sleep
+// nor the way back to the next PAUSE is a gap between two PAUSEs that would start a new spin (PauseSleptAt). What the
+// thread counted goes to the host's counters first, as it is idle anyway: a thread that began fewer than
+// SPIN_COUNT_BATCH spins since its last batch kept them, and a program that short reported none (the pause spin test
+// on GitHub's runners, now and then).
+static void SpinPauseSleep(FEXCore::Core::CpuStateFrame* Frame) {
+  if (Frame->PauseSpins) {
+    SpinPauseCount(Frame);
+  }
+  const uint64_t Frequency = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
+  const uint64_t Age = FEXCore::Utils::SpinWaitLock::GetCycleCounter() - Frame->PauseUnchangedSince;
+  const struct timespec Duration {0, Age < Frequency / 500 ? 50000 : 100000};
+  nanosleep(&Duration, nullptr);
+  Frame->PauseLastTick = Frame->PauseSleptAt = FEXCore::Utils::SpinWaitLock::GetCycleCounter();
 }
 } // namespace
 
